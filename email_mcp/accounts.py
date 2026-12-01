@@ -126,6 +126,26 @@ class AccountApi:
     def patch(self, url: str, **kw: Any) -> Any:
         return self.request("PATCH", url, **kw)
 
+    def content(self, url: str, max_bytes: int | None = None) -> bytes:
+        """Download raw bytes (e.g. a file's /content endpoint), following redirects.
+
+        httpx strips the Authorization header on the cross-host redirect to the
+        storage backend, which is exactly what the pre-signed download URL wants.
+        """
+        token = self.manager.access_token(self.account)
+        try:
+            resp = self.manager.http.get(
+                url, headers={"Authorization": f"Bearer {token}"}, follow_redirects=True
+            )
+        except httpx.HTTPError as exc:
+            raise ApiError(0, f"network error: {exc}") from exc
+        if resp.status_code >= 400:
+            raise ApiError(resp.status_code, resp.text[:300] or resp.reason_phrase)
+        data = resp.content
+        if max_bytes is not None and len(data) > max_bytes:
+            return data[:max_bytes]
+        return data
+
 
 class AccountManager:
     def __init__(self, settings: Settings, http: httpx.Client | None = None):

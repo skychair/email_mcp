@@ -87,6 +87,46 @@ def test_graph_time():
     assert _graph_time({"dateTime": "2026-12-01T10:00:00.0000000", "timeZone": "UTC"}) == "2026-12-01T10:00:00Z"
 
 
+def test_extract_text_and_docx():
+    import io
+    import zipfile
+
+    from email_mcp.providers.base import extract_text
+
+    body, handled = extract_text("notes.txt", "text/plain", b"hello world")
+    assert handled and body == "hello world"
+    body, handled = extract_text("page.html", "text/html", b"<p>Hi</p><br>there")
+    assert handled and body == "Hi\n\nthere"
+    body, handled = extract_text("photo.png", "image/png", b"\x89PNG")
+    assert not handled and body == ""
+
+    buf = io.BytesIO()
+    doc = ('<?xml version="1.0"?><w:document xmlns:w="x"><w:body>'
+           "<w:p><w:r><w:t>First line</w:t></w:r></w:p>"
+           "<w:p><w:r><w:t>Second &amp; last</w:t></w:r></w:p>"
+           "</w:body></w:document>")
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("word/document.xml", doc)
+    body, handled = extract_text("report.docx", "", buf.getvalue())
+    assert handled and body == "First line\nSecond & last"
+
+
+def test_drive_item_prefers_remote():
+    from email_mcp.providers.microsoft import _drive_item
+
+    plain = _drive_item({"id": "1", "name": "a.txt", "size": 5, "file": {"mimeType": "text/plain"},
+                         "parentReference": {"driveId": "d1"}})
+    assert plain == {"id": "1", "name": "a.txt", "type": "file", "size": 5, "child_count": None,
+                     "mime_type": "text/plain", "modified": None, "web_url": None,
+                     "drive_id": "d1", "shared": False}
+    folder = _drive_item({"id": "2", "name": "Docs", "folder": {"childCount": 3}})
+    assert folder["type"] == "folder" and folder["child_count"] == 3
+    shared = _drive_item({"id": "local", "name": "x", "remoteItem": {
+        "id": "real", "name": "shared.docx", "file": {"mimeType": "application/msword"},
+        "parentReference": {"driveId": "owner-drive"}}})
+    assert shared["id"] == "real" and shared["drive_id"] == "owner-drive" and shared["shared"] is True
+
+
 def _settings(tmp_path):
     return Settings(data_dir=tmp_path, ms_client_id="cid", google_client_id="g", google_client_secret="s")
 

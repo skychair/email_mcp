@@ -30,7 +30,8 @@ export MS_TENANT="common"
 #       (the port must match OAUTH_REDIRECT_PORT)
 #     * Authentication -> "Allow public client flows": Yes
 #     * API permissions (Microsoft Graph, delegated): offline_access, openid,
-#       profile, email, User.Read, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite
+#       profile, email, User.Read, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite,
+#       Files.Read.All, Sites.Read.All  (the last two are for OneDrive / SharePoint)
 #   Then set MS_CLIENT_ID to the Application (client) ID. A client secret is only
 #   needed for a confidential "Web" app registration.
 # export MS_CLIENT_SECRET=""

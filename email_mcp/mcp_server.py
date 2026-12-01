@@ -28,7 +28,12 @@ Tools that take an optional `account` act on all accounts when it is omitted;
 unique within an account, so always pass the `account_id` returned with a
 message back to get_message / reply_to_email / mark_read. If a tool reports an
 account needs re-authentication, ask the user to re-authenticate it in the
-email_mcp terminal app."""
+email_mcp terminal app.
+
+Microsoft 365 accounts also expose files: list_drives and list_sharepoint_sites
+find OneDrive and shared document libraries (each gives a drive_id), list_files
+and search_files browse them, and read_file returns a file's text. Drive and
+item ids are per account, so keep the drive_id/account that a file came from."""
 
 
 def _parse_dt(value: str) -> datetime:
@@ -47,12 +52,24 @@ class EmailTools:
         self.manager = manager
         self.poller = poller
 
-    def _fan_out(self, account: str | None, fn: Callable[[Account], list[dict[str, Any]]]) -> tuple[list, list]:
+    def _fan_out(
+        self,
+        account: str | None,
+        fn: Callable[[Account], list[dict[str, Any]]],
+        files_only: bool = False,
+    ) -> tuple[list, list]:
         accounts = self.manager.select(account)
+        if files_only:
+            accounts = [a for a in accounts if self.manager.provider(a).supports_files]
         results: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
         if not accounts:
-            return results, [{"error": "No accounts configured. Add one in the email_mcp app."}]
+            msg = (
+                "No file-capable accounts (OneDrive/SharePoint needs a Microsoft 365 account)."
+                if files_only
+                else "No accounts configured. Add one in the email_mcp app."
+            )
+            return results, [{"error": msg}]
         with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
             futures = {pool.submit(fn, a): a for a in accounts}
             for fut, acct in futures.items():
@@ -124,6 +141,57 @@ class EmailTools:
             self.manager.api(a), subject, start, end, timezone_name, location, body, attendees
         )
         log.info("MCP: created event '%s' on %s", subject, a.label)
+        return _tag(a, res)
+
+    # -------------------------------------------------------------- files
+    def _file_account(self, account: str) -> Account:
+        a = self.manager.get(account)
+        if not self.manager.provider(a).supports_files:
+            raise ValueError(f"{a.label} is a {a.provider} account; file access needs a Microsoft 365 account")
+        return a
+
+    def list_drives(self, account) -> dict[str, Any]:
+        def run(a: Account):
+            return self.manager.provider(a).list_drives(self.manager.api(a))
+
+        drives, errors = self._fan_out(account, run, files_only=True)
+        return {"drives": drives, "errors": errors}
+
+    def list_sharepoint_sites(self, account, query) -> dict[str, Any]:
+        def run(a: Account):
+            return self.manager.provider(a).list_sites(self.manager.api(a), query)
+
+        sites, errors = self._fan_out(account, run, files_only=True)
+        return {"sites": sites, "errors": errors}
+
+    def list_files(self, account, drive_id, folder_id, path, limit) -> dict[str, Any]:
+        limit = max(1, min(limit, 200))
+        specific = bool(drive_id or folder_id or path)
+        if specific and not account:
+            return {"files": [], "errors": [{"error": "Specify an account when drive_id, folder_id or path is given."}]}
+
+        def run(a: Account):
+            return self.manager.provider(a).list_files(self.manager.api(a), drive_id, folder_id, path, limit)
+
+        files, errors = self._fan_out(account, run, files_only=True)
+        files.sort(key=lambda f: (f.get("type") != "folder", (f.get("name") or "").lower()))
+        return {"files": files, "errors": errors}
+
+    def search_files(self, account, query, drive_id, limit) -> dict[str, Any]:
+        limit = max(1, min(limit, 100))
+        if drive_id and not account:
+            return {"files": [], "errors": [{"error": "Specify an account when drive_id is given."}]}
+
+        def run(a: Account):
+            return self.manager.provider(a).search_files(self.manager.api(a), query, drive_id, limit)
+
+        files, errors = self._fan_out(account, run, files_only=True)
+        return {"files": files, "errors": errors}
+
+    def read_file(self, account, item_id, drive_id, path, max_chars) -> dict[str, Any]:
+        a = self._file_account(account)
+        res = self.manager.provider(a).read_file(self.manager.api(a), item_id, drive_id, path, max_chars)
+        log.info("MCP: read file %s from %s", res.get("name") or item_id or path, a.label)
         return _tag(a, res)
 
 
@@ -225,6 +293,72 @@ def build_server(manager: AccountManager, poller: Poller) -> MCPServer:
         """Create a calendar event. start/end are local ISO datetimes (e.g. 2026-12-01T15:00:00)
         in the IANA `timezone` (e.g. America/New_York). Attendees receive invitations."""
         return await call(tools.create_event, account, subject, start, end, timezone, location, body, attendees)
+
+    # --- Files: OneDrive and SharePoint document libraries (Microsoft 365) ----
+    @mcp.tool()
+    async def list_drives(account: str | None = None) -> dict[str, Any]:
+        """List the OneDrive(s) available to each Microsoft 365 account.
+
+        Returns a `drive_id` for each drive; pass it to list_files / search_files /
+        read_file. For SharePoint / shared team libraries use list_sharepoint_sites.
+        Google accounts are skipped.
+        """
+        return await call(tools.list_drives, account)
+
+    @mcp.tool()
+    async def list_sharepoint_sites(account: str | None = None, query: str | None = None) -> dict[str, Any]:
+        """Find SharePoint sites and their shared document libraries (Microsoft 365).
+
+        `query` filters sites by name (omit to list sites you follow). Each site
+        lists its libraries with a `drive_id` to use with list_files / read_file.
+        """
+        return await call(tools.list_sharepoint_sites, account, query)
+
+    @mcp.tool()
+    async def list_files(
+        account: str | None = None,
+        drive_id: str | None = None,
+        folder_id: str | None = None,
+        path: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List files and folders in OneDrive or a SharePoint library (Microsoft 365).
+
+        With no arguments, lists the root of each account's OneDrive. Narrow with
+        `drive_id` (from list_drives / list_sharepoint_sites) and then either
+        `folder_id` (a folder's id) or `path` (e.g. "Documents/Reports"). Use
+        drive_id="shared" for files other people have shared with the account.
+        Folders sort first. An account is required when drive_id/folder_id/path is set.
+        """
+        return await call(tools.list_files, account, drive_id, folder_id, path, limit)
+
+    @mcp.tool()
+    async def search_files(
+        account: str | None = None, query: str = "", drive_id: str | None = None, limit: int = 25
+    ) -> dict[str, Any]:
+        """Search file names and contents in OneDrive or a SharePoint library (Microsoft 365).
+
+        Searches each account's OneDrive by default; pass `drive_id` (with an
+        `account`) to search one specific drive/library instead.
+        """
+        return await call(tools.search_files, account, query, drive_id, limit)
+
+    @mcp.tool()
+    async def read_file(
+        account: str,
+        item_id: str | None = None,
+        drive_id: str | None = None,
+        path: str | None = None,
+        max_chars: int = 20000,
+    ) -> dict[str, Any]:
+        """Read a file's text from OneDrive or a SharePoint library (Microsoft 365).
+
+        Identify the file by `item_id` (from list_files / search_files, with its
+        `drive_id`) or by `path` within a drive (e.g. "Documents/notes.txt").
+        Text and Word (.docx) files are returned as `body`; other types return a
+        `download_url` instead. Large files are not read inline.
+        """
+        return await call(tools.read_file, account, item_id, drive_id, path, max_chars)
 
     return mcp
 

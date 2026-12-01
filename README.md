@@ -205,6 +205,17 @@ For Claude Desktop or other clients, point an HTTP MCP connection at the same UR
 | `check_new_mail` | Poll now and return mail that arrived since the previous check |
 | `list_events` | Calendar events across accounts for a date range |
 | `create_event` | Create a calendar event (with optional attendees/invitations) |
+| `list_drives` | OneDrive(s) available to each Microsoft 365 account |
+| `list_sharepoint_sites` | SharePoint sites and their shared document libraries |
+| `list_files` | Browse a OneDrive / library folder (or files shared with you) |
+| `search_files` | Search file names and contents in OneDrive / a library |
+| `read_file` | Read a file's text (text and Word `.docx`; others give a download URL) |
+
+The file tools (OneDrive and SharePoint document libraries) are **read-only** and
+**Microsoft 365 only**; Google accounts are skipped. `list_drives`,
+`list_sharepoint_sites`, `read_file` and friends return a `drive_id`/`item_id`
+pair per file — pass the same `drive_id` and `account` back to read it. Use
+`drive_id="shared"` in `list_files` for files others have shared with you.
 
 `account` arguments accept the account id, label or email address. Results
 from multi-account tools are tagged with `account_id`/`account` and include a
@@ -229,6 +240,12 @@ per-account `errors` list, so one broken account never hides the others.
   applications" in the Entra app.
 - **`AADSTS7000218` / client secret required**: enable "Allow public client
   flows" in the Entra app's Authentication page, or set `MS_CLIENT_SECRET`.
+- **File tools say "needs re-authentication" or return a permission error**:
+  OneDrive/SharePoint access was added after you first signed in, so existing
+  Microsoft 365 accounts need new consent. Press `r` in the app to
+  re-authenticate them (you'll be asked to approve the file permissions).
+  SharePoint shared libraries require a work/school account; personal Microsoft
+  accounts have OneDrive only.
 - **Google refresh tokens expire after 7 days**: that happens while the OAuth
   consent screen is in "Testing"; publish the app (it can stay unverified for
   personal use) to get long-lived tokens.

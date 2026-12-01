@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from email_mcp.config import ConfigError, Settings, is_real
 from email_mcp.oauth import OAuthConfig
-from email_mcp.providers.base import Provider, iso_utc
+from email_mcp.providers.base import ApiError, Provider, extract_text, iso_utc
 
 if TYPE_CHECKING:
     from email_mcp.accounts import AccountApi
@@ -22,9 +23,16 @@ SCOPES = [
     "Mail.ReadWrite",
     "Mail.Send",
     "Calendars.ReadWrite",
+    "Files.Read.All",  # OneDrive + files shared with the user + SharePoint libraries
+    "Sites.Read.All",  # SharePoint sites / shared document libraries
 ]
 
 MSG_SELECT = "id,conversationId,subject,from,toRecipients,receivedDateTime,bodyPreview,isRead,hasAttachments"
+
+# Fields selected when listing drive items.
+ITEM_SELECT = "id,name,size,file,folder,webUrl,lastModifiedDateTime,parentReference"
+# Don't read more than this inline; larger files are offered via download_url.
+MAX_READ_BYTES = 10 * 1024 * 1024
 
 
 def _addr(r: dict | None) -> str:
@@ -87,9 +95,32 @@ def _event(ev: dict) -> dict[str, Any]:
     }
 
 
+def _drive_item(it: dict) -> dict[str, Any]:
+    # A "shared with me" entry wraps the real item in remoteItem; prefer that so
+    # the returned id/drive_id can be used directly with read_file.
+    remote = it.get("remoteItem") or {}
+    src = {**it, **remote} if remote else it
+    folder = src.get("folder")
+    file = src.get("file") or {}
+    ref = src.get("parentReference") or {}
+    return {
+        "id": src.get("id"),
+        "name": src.get("name") or it.get("name"),
+        "type": "folder" if folder is not None else "file",
+        "size": src.get("size"),
+        "child_count": (folder or {}).get("childCount") if folder is not None else None,
+        "mime_type": file.get("mimeType", ""),
+        "modified": src.get("lastModifiedDateTime"),
+        "web_url": src.get("webUrl") or it.get("webUrl"),
+        "drive_id": ref.get("driveId"),
+        "shared": bool(remote),
+    }
+
+
 class MicrosoftProvider(Provider):
     key = "m365"
     display_name = "Microsoft 365 / Outlook"
+    supports_files = True
 
     def is_configured(self, settings: Settings) -> bool:
         return is_real(settings.ms_client_id)
@@ -214,3 +245,96 @@ class MicrosoftProvider(Provider):
         if attendees:
             payload["attendees"] = [{"emailAddress": {"address": a}, "type": "required"} for a in attendees]
         return _event(api.post(f"{GRAPH}/me/events", json=payload, headers={"Prefer": 'outlook.timezone="UTC"'}))
+
+    # ------------------------------------------------------------------ files
+    def _drive_base(self, drive_id: str | None) -> str:
+        return f"{GRAPH}/drives/{drive_id}" if drive_id else f"{GRAPH}/me/drive"
+
+    def list_drives(self, api, limit=50):
+        data = api.get(f"{GRAPH}/me/drives", params={"$select": "id,name,driveType,owner,webUrl"})
+        out = []
+        for d in data.get("value", [])[:limit]:
+            owner = ((d.get("owner") or {}).get("user") or {}).get("displayName", "")
+            out.append(
+                {
+                    "drive_id": d.get("id"),
+                    "name": d.get("name") or d.get("driveType"),
+                    "type": d.get("driveType"),
+                    "owner": owner,
+                    "web_url": d.get("webUrl"),
+                }
+            )
+        return out
+
+    def list_sites(self, api, query=None, limit=25):
+        params = {"search": query} if query else {"search": "*"}
+        data = api.get(f"{GRAPH}/sites", params=params)
+        out = []
+        for s in data.get("value", [])[:limit]:
+            entry = {
+                "site_id": s.get("id"),
+                "name": s.get("displayName") or s.get("name"),
+                "web_url": s.get("webUrl"),
+                "libraries": [],
+            }
+            try:
+                drives = api.get(f"{GRAPH}/sites/{s['id']}/drives", params={"$select": "id,name,webUrl"})
+                entry["libraries"] = [
+                    {"drive_id": d.get("id"), "name": d.get("name"), "web_url": d.get("webUrl")}
+                    for d in drives.get("value", [])
+                ]
+            except ApiError:
+                pass  # some sites deny drive enumeration; still list the site
+            out.append(entry)
+        return out
+
+    def list_files(self, api, drive_id=None, folder_id=None, path=None, limit=50):
+        # Special target: files other people shared with this user.
+        if drive_id == "shared" or path == "shared":
+            data = api.get(f"{GRAPH}/me/drive/sharedWithMe")
+            return [_drive_item(it) for it in data.get("value", [])[:limit]]
+        base = self._drive_base(drive_id)
+        if folder_id:
+            url = f"{base}/items/{folder_id}/children"
+        elif path:
+            url = f"{base}/root:/{quote(path.strip('/'))}:/children"
+        else:
+            url = f"{base}/root/children"
+        data = api.get(url, params={"$top": limit, "$select": ITEM_SELECT})
+        return [_drive_item(it) for it in data.get("value", [])[:limit]]
+
+    def search_files(self, api, query, drive_id=None, limit=25):
+        base = self._drive_base(drive_id)
+        escaped = quote(query.replace("'", "''"))
+        url = f"{base}/root/search(q='{escaped}')"
+        data = api.get(url, params={"$top": limit, "$select": ITEM_SELECT})
+        return [_drive_item(it) for it in data.get("value", [])[:limit]]
+
+    def read_file(self, api, item_id=None, drive_id=None, path=None, max_chars=20000):
+        base = self._drive_base(drive_id)
+        if item_id:
+            meta_url = f"{base}/items/{item_id}"
+            content_url = f"{base}/items/{item_id}/content"
+        elif path:
+            p = quote(path.strip("/"))
+            meta_url = f"{base}/root:/{p}"
+            content_url = f"{base}/root:/{p}:/content"
+        else:
+            raise ValueError("read_file needs item_id or path")
+        meta = api.get(meta_url, params={"$select": ITEM_SELECT + ",@microsoft.graph.downloadUrl"})
+        info = _drive_item(meta)
+        result = {**info, "download_url": meta.get("@microsoft.graph.downloadUrl")}
+        if info["type"] == "folder":
+            raise ValueError(f"{info['name']!r} is a folder; use list_files to see its contents")
+        size = info.get("size") or 0
+        if size > MAX_READ_BYTES:
+            result.update(body=None, body_truncated=True,
+                          note=f"file is {size} bytes; too large to read inline, use download_url")
+            return result
+        data = api.content(content_url, max_bytes=MAX_READ_BYTES)
+        text, handled = extract_text(info["name"] or "", info["mime_type"], data)
+        if handled:
+            result.update(body=text[:max_chars], body_truncated=len(text) > max_chars)
+        else:
+            result.update(body=None, note="not a text/Word file; use download_url to fetch the raw file")
+        return result
