@@ -14,6 +14,11 @@ from email_mcp.oauth import ReauthRequired
 log = logging.getLogger(__name__)
 
 
+def _msg_key(m: dict[str, Any]) -> str:
+    """A stable identity for a message, resilient to an empty id (scraped mail)."""
+    return m.get("id") or f"{m.get('from', '')}|{m.get('subject', '')}|{m.get('date', '')}"
+
+
 class Poller:
     def __init__(self, manager: AccountManager, interval: int):
         self.manager = manager
@@ -81,20 +86,22 @@ class Poller:
         account.last_check = time.time()
         if account.state == STATE_ERROR:
             account.state, account.state_detail = STATE_OK, ""
-        ids = {m["id"] for m in recent}
+        keys = {_msg_key(m) for m in recent}
         new: list[dict[str, Any]] = []
         with self._lock:
             first = account.id not in self._seen
             seen = self._seen.setdefault(account.id, set())
             if not first:
                 for m in recent:
-                    if m["id"] not in seen:
+                    if _msg_key(m) not in seen:
                         m = {"account_id": account.id, "account": account.label, "account_email": account.email, **m}
                         new.append(m)
                         self._new.append(m)
-            seen |= ids
+            seen |= keys
         for m in new:
-            log.info("New mail [%s] from %s: %s", account.label, m["from"], m["subject"])
+            subject = (m.get("subject") or "(no subject)").strip()
+            sender = (m.get("from") or "unknown").strip()
+            log.info("New email on %s (%s) — from %s: %s", account.label, account.email, sender, subject)
         log.debug("Checked %s: %s unread", account.display, account.unread)
         return new
 

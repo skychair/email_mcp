@@ -370,6 +370,42 @@ def test_browser_mail_routes_to_scraper(tmp_path):
     assert not mgr.mail_scraped(Account("b", "m365", "O", "o@x.com"))  # OAuth account
 
 
+def test_poller_detects_new_mail(tmp_path):
+    from email_mcp.accounts import Account, AccountManager
+    from email_mcp.poller import Poller
+
+    batches = [
+        [{"id": "", "from": "Jen", "subject": "Hi", "date": "2026-12-01T10:00:00Z", "snippet": "", "unread": True}],
+        [{"id": "", "from": "Jen", "subject": "Hi", "date": "2026-12-01T10:00:00Z", "snippet": "", "unread": True},
+         {"id": "", "from": "Bob", "subject": "New!", "date": "2026-12-01T11:00:00Z", "snippet": "", "unread": True}],
+    ]
+    calls = {"n": 0}
+
+    class FakeBroker:
+        def get_token(self, account, capability="any"):
+            return "t"
+        def session_email(self, account_id):
+            return ""
+        def invalidate(self, account_id):
+            pass
+        def scrape_inbox(self, account, unread_only=False, limit=25):
+            b = batches[min(calls["n"], len(batches) - 1)]
+            calls["n"] += 1
+            return list(b)
+
+    mgr = AccountManager(Settings(data_dir=tmp_path), http=httpx.Client())
+    mgr._broker = FakeBroker()
+    acct = Account("a1", "m365", "Sim", "x@sim.com", auth_mode="browser")
+    mgr._accounts["a1"] = acct
+    poller = Poller(mgr, 3600)
+
+    assert poller.check("a1") == []  # first check only seeds
+    new = poller.check("a1")
+    # The second batch's new message is reported even though every id is empty.
+    assert [m["subject"] for m in new] == ["New!"]
+    assert acct.unread == 2
+
+
 def test_parse_messages_owa_shapes():
     from email_mcp.browser import parse_messages
 
