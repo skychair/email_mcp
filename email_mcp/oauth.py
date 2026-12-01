@@ -90,6 +90,27 @@ def parse_redirect(url: str, expected_state: str) -> str:
     return code
 
 
+def is_redirect_url(url: str, redirect_uri: str) -> bool:
+    """True if ``url`` is the loopback redirect carrying an OAuth result.
+
+    Matched leniently (host + port + a code/error query) so it works whether or
+    not the provider keeps the exact path/trailing slash we sent, and whether
+    the host is ``localhost`` or ``127.0.0.1``.
+    """
+    if not url or url.startswith(("about:", "chrome:", "data:")):
+        return False
+    try:
+        got, want = urlparse(url), urlparse(redirect_uri)
+    except ValueError:
+        return False
+    if got.hostname not in ("localhost", "127.0.0.1", "[::1]", "::1"):
+        return False
+    if (got.port or 80) != (want.port or 80):
+        return False
+    qs = parse_qs(got.query)
+    return "code" in qs or "error" in qs
+
+
 def capture_auth_code(
     auth_url: str,
     redirect_uri: str,
@@ -98,16 +119,35 @@ def capture_auth_code(
     channel: str = "",
     timeout: int = 300,
 ) -> str:
-    """Open a headed browser at ``auth_url`` and wait for the redirect."""
+    """Open a headed browser at ``auth_url`` and wait for the loopback redirect.
+
+    The authorization code is read from the browser's address bar once it
+    navigates to the loopback ``redirect_uri``. Nothing listens on that port, so
+    we also intercept the request to show a friendly "you can close this" page
+    instead of a connection error, but capture never depends on that working.
+    """
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
 
     profile_dir.mkdir(parents=True, exist_ok=True)
     captured: dict[str, str] = {}
 
-    def on_redirect(route, request) -> None:
-        captured["url"] = request.url
-        route.fulfill(status=200, content_type="text/html", body=DONE_HTML)
+    def on_redirect(route) -> None:
+        captured.setdefault("url", route.request.url)
+        try:
+            route.fulfill(status=200, content_type="text/html", body=DONE_HTML)
+        except PlaywrightError:
+            pass
+
+    def scan_pages(context) -> None:
+        for pg in list(context.pages):
+            try:
+                url = pg.url
+            except PlaywrightError:
+                continue
+            if is_redirect_url(url, redirect_uri):
+                captured.setdefault("url", url)
+                return
 
     with sync_playwright() as pw:
         launch_kwargs = dict(
@@ -121,24 +161,37 @@ def capture_auth_code(
             launch_kwargs["channel"] = channel
         context = pw.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
         try:
-            context.route(lambda url: url.startswith(redirect_uri), on_redirect)
+            context.route(lambda url: is_redirect_url(url, redirect_uri), on_redirect)
             page = context.pages[0] if context.pages else context.new_page()
             page.goto(auth_url)
             deadline = time.monotonic() + timeout
             while "url" not in captured:
+                scan_pages(context)
+                if "url" in captured:
+                    break
                 if time.monotonic() > deadline:
                     raise AuthCancelled(f"login timed out after {timeout}s")
                 if not context.pages:
                     raise AuthCancelled("browser window was closed before login completed")
                 try:
                     context.pages[0].wait_for_timeout(250)
-                except PlaywrightError as exc:
+                except PlaywrightError:
+                    scan_pages(context)
                     if "url" in captured:
                         break
-                    raise AuthCancelled("browser window was closed before login completed") from exc
-            # Give the "done" page a moment to render before closing.
+                    if not context.pages:
+                        raise AuthCancelled("browser window was closed before login completed")
+            # If interception missed (the page shows a connection/auth error),
+            # replace it with the success page before closing.
+            for pg in list(context.pages):
+                try:
+                    if is_redirect_url(pg.url, redirect_uri):
+                        pg.set_content(DONE_HTML)
+                        break
+                except PlaywrightError:
+                    continue
             try:
-                context.pages[0].wait_for_timeout(750)
+                context.pages[0].wait_for_timeout(600)
             except Exception:  # noqa: BLE001 - best effort
                 pass
         finally:

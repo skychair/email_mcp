@@ -47,6 +47,20 @@ def test_pkce_and_redirect_parsing():
         oauth.parse_redirect("http://localhost:8765/?error=access_denied&state=s1", "s1")
 
 
+def test_is_redirect_url():
+    r = "http://localhost:8765/"
+    assert oauth.is_redirect_url("http://localhost:8765/?code=abc&state=s", r)
+    # Provider dropped the trailing slash before the query:
+    assert oauth.is_redirect_url("http://localhost:8765?code=abc", r)
+    # localhost vs 127.0.0.1 are treated the same:
+    assert oauth.is_redirect_url("http://127.0.0.1:8765/?error=access_denied", r)
+    # Not the redirect: still on the provider, wrong port, or no result param.
+    assert not oauth.is_redirect_url("https://login.microsoftonline.com/common/oauth2?x=1", r)
+    assert not oauth.is_redirect_url("http://localhost:9999/?code=abc", r)
+    assert not oauth.is_redirect_url("http://localhost:8765/", r)
+    assert not oauth.is_redirect_url("about:blank", r)
+
+
 def _b64(s):
     return base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
 
