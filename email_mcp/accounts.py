@@ -178,6 +178,7 @@ class AccountManager:
         self._reauth_listeners: list[Callable[[Account], None]] = []
         self._change_listeners: list[Callable[[], None]] = []
         self._broker: Any = None
+        self._prefs: dict[str, Any] = {}
         self.load()
 
     # ----------------------------------------------------------- persistence
@@ -188,14 +189,27 @@ class AccountManager:
         data = json.loads(path.read_text())
         with self._lock:
             self._accounts = {d["id"]: Account.from_dict(d) for d in data.get("accounts", [])}
+            self._prefs = dict(data.get("prefs", {}))
         log.info("Loaded %d account(s) from %s", len(self._accounts), path)
+
+    def get_pref(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            return self._prefs.get(key, default)
+
+    def set_pref(self, key: str, value: Any) -> None:
+        with self._lock:
+            if self._prefs.get(key) == value:
+                return
+            self._prefs[key] = value
+        self.save()
 
     def save(self) -> None:
         path = self.settings.accounts_file
         path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(path.parent, 0o700)
         with self._lock:
-            payload = {"version": 1, "accounts": [a.to_dict() for a in self._accounts.values()]}
+            payload = {"version": 1, "accounts": [a.to_dict() for a in self._accounts.values()],
+                       "prefs": self._prefs}
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".accounts-", suffix=".json")
         try:
             with os.fdopen(fd, "w") as fh:

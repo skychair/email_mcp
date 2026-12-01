@@ -52,7 +52,10 @@ def main(argv: list[str] | None = None) -> int:
     logs = setup_logging(settings.log_level, settings.log_file, console=args.headless)
     log = logging.getLogger("email_mcp")
     manager = AccountManager(settings)
-    poller = Poller(manager, settings.poll_interval)
+    # A saved runtime override wins over the exports default; CLI/env can force it.
+    saved_interval = manager.get_pref("poll_interval")
+    interval = settings.poll_interval if "POLL_INTERVAL_SECONDS" in os.environ else (saved_interval or settings.poll_interval)
+    poller = Poller(manager, max(30, int(interval)))
     mcp = McpServerThread(settings, manager, poller)
     mcp.start()
     poller.start()

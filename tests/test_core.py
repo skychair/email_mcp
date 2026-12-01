@@ -370,6 +370,20 @@ def test_browser_mail_routes_to_scraper(tmp_path):
     assert not mgr.mail_scraped(Account("b", "m365", "O", "o@x.com"))  # OAuth account
 
 
+def test_poll_interval_persists(tmp_path):
+    from email_mcp.accounts import AccountManager
+    from email_mcp.poller import Poller
+
+    s = Settings(data_dir=tmp_path)
+    mgr = AccountManager(s, http=httpx.Client())
+    Poller(mgr, 300).set_interval(120)
+    assert mgr.get_pref("poll_interval") == 120
+
+    reloaded = AccountManager(s, http=httpx.Client())  # reads accounts.json fresh
+    assert reloaded.get_pref("poll_interval") == 120
+    assert reloaded.get_pref("missing", 7) == 7
+
+
 def test_set_interval_reschedules_without_checking(tmp_path):
     import time as _time
 

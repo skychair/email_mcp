@@ -77,7 +77,9 @@ export MCP_PORT=8750
 export MCP_AUTH_TOKEN=""
 
 # --- App behaviour ------------------------------------------------------------
-# Seconds between automatic new-mail checks (minimum 30).
+# Seconds between automatic new-mail checks (minimum 30). This is the initial
+# default; changing it in the app with the "i" action is saved and takes
+# precedence on later runs (set it in the shell environment to force this value).
 export POLL_INTERVAL_SECONDS=300
 # Where account tokens (accounts.json, mode 600), browser profiles and the log
 # file are stored. Defaults to ~/.local/share/email_mcp

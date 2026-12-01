@@ -45,12 +45,17 @@ class Poller:
         self._check_now = True
         self._wake.set()
 
-    def set_interval(self, seconds: int) -> None:
+    def set_interval(self, seconds: int, persist: bool = True) -> None:
         self.interval = max(30, seconds)
         self.next_check = time.time() + self.interval
         # Wake the loop so it re-sleeps for the new interval right away, instead
         # of finishing the old (possibly much longer) sleep first.
         self._wake.set()
+        if persist:
+            try:
+                self.manager.set_pref("poll_interval", self.interval)
+            except Exception:  # noqa: BLE001
+                log.exception("could not save poll interval")
         log.info("Poll interval set to %ss; next check in %ss", self.interval, self.interval)
 
     def _run(self) -> None:
