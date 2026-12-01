@@ -201,17 +201,25 @@ class GraphTokenBroker:
 
         found: dict[str, dict] = {}
 
+        seen_json: list[str] = []  # candidate JSON endpoints, for diagnostics
+
         def on_response(response) -> None:
             url = response.url
             host = (urlparse(url).hostname or "").lower()
             if not any(h in host for h in self.scrape_hosts):
                 return
-            if not any(k in url for k in ("service.svc", "FindConversation", "FindItem",
-                                          "GetConversationItems", "search", "messages", "ReactList")):
-                return
             try:
                 if "json" not in (response.headers.get("content-type", "")):
                     return
+            except Exception:  # noqa: BLE001
+                return
+            if len(seen_json) < 60:
+                seen_json.append(url.split("?")[0])
+            if not any(k in url for k in ("service.svc", "FindConversation", "FindItem",
+                                          "GetConversationItems", "search", "messages", "ReactList",
+                                          " owa", "/mail/", "conversation", "Conversation")):
+                return
+            try:
                 payload = response.json()
             except Exception:  # noqa: BLE001
                 return
@@ -251,9 +259,12 @@ class GraphTokenBroker:
                 except Exception:  # noqa: BLE001
                     pass
         if not found:
+            # Log the JSON endpoints Outlook actually used, to tune the parser.
+            sample = ", ".join(sorted(set(seen_json))[:15])
+            log.warning("%s: Outlook scrape found no messages. JSON endpoints seen: %s", label, sample or "none")
             raise BrowserAuthError(
                 f"{label}: could not read the inbox from Outlook on the web. The session may have expired "
-                "(re-authenticate the account), or Outlook's page changed."
+                "(re-authenticate the account), or Outlook's page changed. See the log for the endpoints seen."
             )
         # Newest first when a date is present.
         return sorted(found.values(), key=lambda m: m.get("date") or "", reverse=True)
