@@ -94,6 +94,11 @@ def jwt_audience(token: str) -> str:
     return str(_claims(token).get("aud", ""))
 
 
+def jwt_upn(token: str) -> str:
+    c = _claims(token)
+    return str(c.get("preferred_username") or c.get("upn") or c.get("unique_name") or c.get("email") or "")
+
+
 class _Token:
     __slots__ = ("value", "scopes", "expiry", "audience", "is_graph")
 
@@ -180,6 +185,15 @@ class GraphTokenBroker:
     def invalidate(self, account_id: str) -> None:
         with self._pool_lock:
             self._pool.pop(account_id, None)
+
+    def session_email(self, account_id: str) -> str:
+        """The signed-in user's address, read from any captured token's claims."""
+        with self._pool_lock:
+            for t in self._pool.get(account_id, []):
+                upn = jwt_upn(t.value)
+                if upn:
+                    return upn
+        return ""
 
     # ----------------------------------------------- Outlook mail scraping
     def scrape_inbox(self, account, unread_only: bool = False, limit: int = 25) -> list[dict]:
@@ -337,14 +351,30 @@ class GraphTokenBroker:
         if self.settings.browser_channel:
             launch_kwargs["channel"] = self.settings.browser_channel
 
-        def signed_in() -> bool:
+        # Track the current URL(s) so we can log progress and detect sign-in.
+        def current_urls() -> list[str]:
+            out = []
             for pg in list(context.pages):
                 try:
-                    if _signed_in(pg.url) or collected:
-                        return True
+                    out.append(pg.url)
                 except PlaywrightError:
                     continue
-            return bool(collected)
+            return out
+
+        signed_marker = {"n": 0}
+
+        def is_signed_in() -> bool:
+            # A captured bearer token to any Microsoft host means we're signed in.
+            if collected:
+                return True
+            # Otherwise require two consecutive reads on an app host, so a brief
+            # moment on the app URL before it redirects to the login page doesn't
+            # count as signed in.
+            if any(_signed_in(u) for u in current_urls()):
+                signed_marker["n"] += 1
+                return signed_marker["n"] >= 2
+            signed_marker["n"] = 0
+            return False
 
         with sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
@@ -352,21 +382,35 @@ class GraphTokenBroker:
             try:
                 page = context.pages[0] if context.pages else context.new_page()
                 deadline = time.monotonic() + timeout
-                for i, url in enumerate(urls):
+                try:
+                    page.goto(urls[0], wait_until="commit", timeout=30000)
+                except PlaywrightError:
+                    pass
+
+                if interactive:
+                    log.info("%s: waiting for you to sign in to Outlook in the browser window…", label)
+                    next_log = time.monotonic() + 8
+                    while not is_signed_in() and time.monotonic() < deadline:
+                        if not context.pages:
+                            raise BrowserAuthError(f"{label}: sign-in window was closed before completing")
+                        if time.monotonic() > next_log:
+                            next_log = time.monotonic() + 8
+                            here = (current_urls() or ["?"])[0]
+                            log.info("%s: still waiting for sign-in (browser at %s)", label, here.split("?")[0][:90])
+                        self._pause(page, context)
+                    if not is_signed_in():
+                        raise BrowserAuthError(f"{label}: timed out waiting for sign-in")
+                    log.info("%s: signed in — collecting access tokens…", label)
+
+                # Visit each app so it mints its token (mail/calendar from Outlook,
+                # files/sites from office.com). Sign-in persists via the profile.
+                for url in urls:
                     if time.monotonic() > deadline:
                         break
                     try:
                         page.goto(url, wait_until="commit", timeout=30000)
                     except PlaywrightError:
                         pass
-                    # Interactive: on the first page, wait for the user to finish
-                    # signing in (detected by reaching an app page OR a token),
-                    # not just for a Graph token (Outlook talks to a different host).
-                    if interactive and i == 0:
-                        while not signed_in() and time.monotonic() < deadline:
-                            if not context.pages:
-                                raise BrowserAuthError(f"{label}: sign-in window was closed before completing")
-                            self._pause(page, context)
                     dwell_until = min(deadline, time.monotonic() + self.dwell)
                     while time.monotonic() < dwell_until:
                         if interactive and not context.pages:
@@ -377,18 +421,22 @@ class GraphTokenBroker:
                     context.close()
                 except Exception:  # noqa: BLE001
                     pass
-        graph_tokens = [t for t in collected.values() if t.is_graph]
-        if not graph_tokens:
-            if interactive and collected:
-                # Signed in, but no Graph token appeared — still a failure for our
-                # Graph-based API, but say what we did see.
+
+        if interactive:
+            # Signed in is enough: mail is read from the session itself, and the
+            # Graph token (if any) adds calendar/files. Email comes from a token.
+            if not collected:
                 raise BrowserAuthError(
-                    f"{label}: signed in, but the session produced no Microsoft Graph token "
-                    f"(only: {', '.join(sorted({t.audience or '?' for t in collected.values()}))}). "
-                    "Mail/calendar/files may not be reachable without admin consent."
+                    f"{label}: signed in, but captured no access token at all; re-authenticate the account."
                 )
+            if not any(t.is_graph for t in collected.values()):
+                log.warning("%s: no Microsoft Graph token from the session — calendar/files may be unavailable "
+                            "(mail is read from Outlook directly).", label)
+            return list(collected.values())
+
+        if not any(t.is_graph for t in collected.values()):
             raise BrowserAuthError(
-                f"{label}: could not get a Microsoft token from the browser session. "
+                f"{label}: could not get a Microsoft Graph token from the browser session. "
                 "The session may not be signed in — re-authenticate the account in the app."
             )
         return list(collected.values())

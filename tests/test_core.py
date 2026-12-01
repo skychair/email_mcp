@@ -247,6 +247,8 @@ def test_browser_session_account(tmp_path):
             profile_dir.mkdir(parents=True, exist_ok=True)
         def get_token(self, account, capability="any"):
             return "browsertok"
+        def session_email(self, account_id):
+            return ""  # force fallback to Graph /me in this test
         def invalidate(self, account_id):
             pass
 

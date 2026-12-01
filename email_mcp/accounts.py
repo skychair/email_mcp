@@ -387,6 +387,20 @@ class AccountManager:
         finally:
             self._auth_lock.release()
 
+    def _identify(self, account: Account, acct_id: str) -> str:
+        """Determine the account's email, preferring the token's claims."""
+        if account.browser_session:
+            email = self.broker.session_email(acct_id)
+            if email:
+                return email
+        try:
+            return self.provider(account).identity(self.api(account))
+        except Exception as exc:  # noqa: BLE001
+            if account.browser_session:
+                log.warning("Could not read email for %s from Graph: %s", account.label, exc)
+                return ""
+            raise
+
     def _browser_login(self, acct_id: str, label: str) -> None:
         """Interactive sign-in for a browser-session account (captures a token)."""
         if not self._auth_lock.acquire(blocking=False):
@@ -409,7 +423,7 @@ class AccountManager:
             else:
                 tokens = self._login(provider, acct_id, None)
             account = Account(id=acct_id, provider=provider_key, label=label, tokens=tokens, auth_mode=auth_mode)
-            account.email = provider.identity(self.api(account))
+            account.email = self._identify(account, acct_id)
         except BaseException:
             self.broker.invalidate(acct_id)
             shutil.rmtree(self.settings.profiles_dir / acct_id, ignore_errors=True)
@@ -446,7 +460,7 @@ class AccountManager:
                 self.broker.invalidate(account.id)
                 self._browser_login(account.id, account.label)
                 tokens: dict[str, Any] = {}
-                email = provider.identity(self.api(account))
+                email = self._identify(account, account.id)
             else:
                 tokens = self._login(provider, account.id, account.email or None)
                 probe = Account(id=account.id, provider=account.provider, label=account.label, tokens=tokens)
