@@ -47,6 +47,26 @@ Supports multiple accounts m365 and gmail and runs an MCP so you can have more t
 
 ## Setup
 
+### Quick start: `run.sh`
+
+On macOS/Linux, `run.sh` does the whole setup for you:
+
+```bash
+cp exports.example exports
+```
+
+Edit `exports` (see below), then:
+
+```bash
+./run.sh
+```
+
+On first run it creates `.venv`, installs `requirements.txt` and Playwright's
+Chromium, then starts the app inside the venv. Later runs reinstall only when
+`requirements.txt` changes. Arguments pass through, e.g. `./run.sh --headless`.
+
+### Manual setup
+
 ```bash
 git clone https://github.com/skychair/email_mcp.git
 ```
