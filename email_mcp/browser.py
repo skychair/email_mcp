@@ -376,17 +376,19 @@ class GraphTokenBroker:
         signed_marker = {"n": 0}
 
         def is_signed_in() -> bool:
-            # A captured bearer token to any Microsoft host means we're signed in.
+            # Primary, reliable signal: a captured bearer token to a Microsoft
+            # host only happens once actually authenticated.
             if collected:
                 return True
-            # Otherwise require two consecutive reads on an app host, so a brief
-            # moment on the app URL before it redirects to the login page doesn't
-            # count as signed in.
+            # Fallback only: stay on an app host (not login) for a sustained
+            # period. The new Outlook briefly shows its shell on an app URL
+            # before redirecting to the login page, so this must be slow enough
+            # not to fire during that — otherwise we'd navigate away mid-login.
             if any(_signed_in(u) for u in current_urls()):
                 signed_marker["n"] += 1
-                return signed_marker["n"] >= 2
-            signed_marker["n"] = 0
-            return False
+            else:
+                signed_marker["n"] = 0
+            return signed_marker["n"] >= 50  # ~15s of continuous app-host URL
 
         with sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
