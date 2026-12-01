@@ -7,21 +7,32 @@
 # The app reads `exports` automatically on start-up. You can also `source exports`
 # in your shell; variables already set in the environment win over the file.
 
-# --- Microsoft 365 / Outlook.com (Microsoft Entra app registration) ---------
-# Azure portal -> Microsoft Entra ID -> App registrations -> New registration
-#   * Supported account types: "Accounts in any organizational directory and
-#     personal Microsoft accounts" (or narrower, to match MS_TENANT below)
-#   * Platform: "Mobile and desktop applications", redirect URI:
-#         http://localhost:8765/
-#     (the port must match OAUTH_REDIRECT_PORT)
-#   * Authentication -> "Allow public client flows": Yes
-#   * API permissions (Microsoft Graph, delegated): offline_access, openid,
-#     profile, email, User.Read, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite
-export MS_CLIENT_ID="00000000-0000-0000-0000-000000000000"
+# --- Microsoft 365 / Outlook.com ---------------------------------------------
+# NO APP REGISTRATION NEEDED. Leave MS_CLIENT_ID blank and the app signs you in
+# with Microsoft's built-in public client ("Microsoft Graph Command Line Tools",
+# the same one the official Graph CLI / PowerShell use). You just log in as a
+# normal user in the browser window and the app captures the tokens.
+#
+# Notes:
+#   * Personal Microsoft accounts and most work/school accounts work as-is.
+#   * Some organizations restrict user consent or block this client; there the
+#     first login shows "Need admin approval" and a tenant admin must approve it
+#     (or you register your own app and set MS_CLIENT_ID below).
+export MS_CLIENT_ID=""
 # "common" (work + personal), "organizations" (work/school only),
 # "consumers" (personal only) or a specific tenant id / domain.
 export MS_TENANT="common"
-# Only needed if you registered a confidential "Web" client instead of a public one.
+#
+# Optional: use your OWN Entra app registration instead of the built-in client.
+#   Azure portal -> Microsoft Entra ID -> App registrations -> New registration
+#     * Supported account types: match MS_TENANT above
+#     * Platform "Mobile and desktop applications", redirect http://localhost:8765/
+#       (the port must match OAUTH_REDIRECT_PORT)
+#     * Authentication -> "Allow public client flows": Yes
+#     * API permissions (Microsoft Graph, delegated): offline_access, openid,
+#       profile, email, User.Read, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite
+#   Then set MS_CLIENT_ID to the Application (client) ID. A client secret is only
+#   needed for a confidential "Web" app registration.
 # export MS_CLIENT_SECRET=""
 
 # --- Google (Gmail / Google Calendar) ----------------------------------------

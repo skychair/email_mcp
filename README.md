@@ -114,9 +114,21 @@ Then edit `exports`. The app reads it automatically at start-up (use
 `--exports PATH` for a different file). You can also `source exports` in your
 shell; variables already set in the environment take precedence over the file.
 
+**Microsoft 365 needs no setup.** Leave `MS_CLIENT_ID` blank and the app signs
+you in with Microsoft's built-in public client (the same "Microsoft Graph
+Command Line Tools" client the official Graph CLI uses). You log in as a normal
+user in the browser window and the app captures the tokens — no app
+registration. Some organizations restrict this client; if the first login shows
+"Need admin approval", a tenant admin must approve it or you register your own
+app and set `MS_CLIENT_ID`.
+
+**Google does require a one-time OAuth client** (a free "Desktop app" client in
+the Google Cloud console); there is no shareable public client for Gmail. The
+steps are in [`exports.example`](exports.example).
+
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `MS_CLIENT_ID` | – | Entra app (client) id for Microsoft 365 / Outlook accounts |
+| `MS_CLIENT_ID` | built-in public client | Set only to use your own Entra app instead |
 | `MS_TENANT` | `common` | `common`, `organizations`, `consumers` or a tenant id |
 | `MS_CLIENT_SECRET` | – | Only for confidential (web) app registrations |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | – | Google "Desktop app" OAuth client |

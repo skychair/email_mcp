@@ -23,6 +23,13 @@ PLACEHOLDER_VALUES = {
     "GOCSPX-xxxxxxxxxxxxxxxxxxxxxxxx",
 }
 
+# Microsoft first-party "public client" that any user can sign into interactively
+# without registering their own app. This is the client the official Microsoft
+# Graph CLI / PowerShell SDK use; it is a public client (no secret) that allows
+# loopback redirects, so you just log in as a regular user and we capture the
+# tokens. Used automatically when MS_CLIENT_ID is left blank in exports.
+MS_PUBLIC_CLIENT_ID = "14d82eec-204b-4c2f-b7e8-296a70dab67e"
+
 
 def is_real(value: str) -> bool:
     """True if a credential is set and isn't the exports.example placeholder."""
@@ -72,6 +79,7 @@ class Settings:
     ms_client_id: str = ""
     ms_client_secret: str = ""
     ms_tenant: str = "common"
+    ms_shared_client: bool = False  # using the built-in public client (no registration)
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8750
     mcp_auth_token: str = ""
@@ -101,11 +109,19 @@ class Settings:
     @classmethod
     def from_env(cls, env: dict[str, str]) -> "Settings":
         data_dir = env.get("EMAIL_MCP_DATA_DIR", "").strip()
+        # Fall back to the built-in public client so M365 works with no app
+        # registration; an explicit MS_CLIENT_ID (not the placeholder) wins.
+        ms_client_id = env.get("MS_CLIENT_ID", "").strip()
+        ms_shared_client = not is_real(ms_client_id)
+        if ms_shared_client:
+            ms_client_id = MS_PUBLIC_CLIENT_ID
         return cls(
             google_client_id=env.get("GOOGLE_CLIENT_ID", "").strip(),
             google_client_secret=env.get("GOOGLE_CLIENT_SECRET", "").strip(),
-            ms_client_id=env.get("MS_CLIENT_ID", "").strip(),
-            ms_client_secret=env.get("MS_CLIENT_SECRET", "").strip(),
+            ms_client_id=ms_client_id,
+            ms_shared_client=ms_shared_client,
+            # A public client has no secret; ignore any stray MS_CLIENT_SECRET.
+            ms_client_secret="" if ms_shared_client else env.get("MS_CLIENT_SECRET", "").strip(),
             ms_tenant=env.get("MS_TENANT", "").strip() or "common",
             mcp_host=env.get("MCP_HOST", "").strip() or "127.0.0.1",
             mcp_port=_int(env, "MCP_PORT", 8750),

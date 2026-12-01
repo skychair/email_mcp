@@ -57,6 +57,10 @@ def main(argv: list[str] | None = None) -> int:
     mcp.start()
     poller.start()
 
+    if settings.ms_shared_client:
+        log.info("Microsoft 365: using the built-in public client (no app registration). "
+                 "Set MS_CLIENT_ID in exports to use your own app instead.")
+
     if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         log.warning("No DISPLAY/WAYLAND_DISPLAY set: the login browser window cannot open on this machine")
 

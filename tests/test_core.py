@@ -135,12 +135,23 @@ def test_refresh_success_and_api_retry(tmp_path):
     assert acct.tokens["refresh_token"] == "r" and acct.tokens["expires_at"] > time.time()
 
 
-def test_placeholder_credentials_not_configured():
-    from email_mcp.config import PROJECT_ROOT
-    from email_mcp.providers import PROVIDERS
+def test_placeholder_google_not_configured_microsoft_uses_public_client():
+    from email_mcp.config import MS_PUBLIC_CLIENT_ID, PROJECT_ROOT
+    from email_mcp.providers import get_provider
 
     example = Settings.from_env(parse_exports(PROJECT_ROOT / "exports.example"))
-    assert not any(p.is_configured(example) for p in PROVIDERS.values())
-    real = Settings(ms_client_id="3f1c2a9e-1111-2222-3333-444455556666", google_client_id="x.apps.googleusercontent.com",
-                    google_client_secret="GOCSPX-real")
-    assert all(p.is_configured(real) for p in PROVIDERS.values())
+    # Google placeholder -> not configured; Microsoft falls back to the public client.
+    assert not get_provider("google").is_configured(example)
+    assert example.ms_shared_client and example.ms_client_id == MS_PUBLIC_CLIENT_ID
+    assert get_provider("m365").is_configured(example)
+    cfg = get_provider("m365").oauth_config(example)
+    assert cfg.client_id == MS_PUBLIC_CLIENT_ID and cfg.client_secret == ""
+
+
+def test_explicit_ms_client_id_overrides_public_client():
+    s = Settings.from_env({"MS_CLIENT_ID": "3f1c2a9e-1111-2222-3333-444455556666"})
+    assert not s.ms_shared_client and s.ms_client_id == "3f1c2a9e-1111-2222-3333-444455556666"
+    g = Settings.from_env({"GOOGLE_CLIENT_ID": "x.apps.googleusercontent.com", "GOOGLE_CLIENT_SECRET": "GOCSPX-real"})
+    from email_mcp.providers import get_provider
+
+    assert get_provider("google").is_configured(g)
