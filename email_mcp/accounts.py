@@ -260,21 +260,23 @@ class AccountManager:
     def provider(self, account: Account) -> Provider:
         return get_provider(account.provider)
 
-    def _browser_token(self, account: Account) -> str:
+    def _browser_token(self, account: Account, capability: str = "any") -> str:
         from email_mcp.browser import BrowserAuthError
 
         try:
-            return self.broker.get_token(account)
+            return self.broker.get_token(account, capability)
         except BrowserAuthError as exc:
-            if account.id in self._accounts:
+            # A missing capability (e.g. this session's token has no mail scope)
+            # is not a reason to force re-auth; only a dead session is.
+            if account.id in self._accounts and "does not include" not in str(exc):
                 self._flag_reauth(account, str(exc))
             raise oauth.ReauthRequired(str(exc)) from exc
 
-    def api(self, account: Account) -> AccountApi:
-        # Browser-session accounts have no OAuth tokens; everything (mail,
-        # calendar, files) runs on a Graph token captured from the browser.
+    def api(self, account: Account, capability: str = "any") -> AccountApi:
+        # Browser-session accounts have no OAuth tokens; mail, calendar and files
+        # each run on a Graph token captured from the browser for that capability.
         if account.browser_session:
-            return AccountApi(self, account, token=self._browser_token(account))
+            return AccountApi(self, account, token=self._browser_token(account, capability))
         return AccountApi(self, account)
 
     @property
@@ -295,7 +297,7 @@ class AccountManager:
         browser session so no admin consent / extra scopes are needed.
         """
         if account.browser_session or not self.settings.ms_extra_scopes:
-            return AccountApi(self, account, token=self._browser_token(account))
+            return AccountApi(self, account, token=self._browser_token(account, "files"))
         return AccountApi(self, account)
 
     # --------------------------------------------------------------- tokens

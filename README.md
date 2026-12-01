@@ -163,11 +163,14 @@ python -m email_mcp
       sign-in shows "Approval required" / "Need admin approval" even for
       Microsoft's own tools). You just sign in to Outlook/Office on the web as a
       normal user — no app consent, no admin approval — and the app rides that
-      signed-in session, refreshing it headlessly as needed. Note: this depends
-      on the access your browser session is granted, so **reading** mail,
-      calendar and files works but **sending** mail may be blocked; the session
-      also needs an occasional re-sign-in (press `r`). Accounts in this mode show
-      as `m365·b` in the status panel.
+      signed-in session, refreshing it headlessly as needed. It captures a
+      separate token from Outlook (mail/calendar) and office.com (OneDrive/
+      SharePoint) and uses whichever has the scope a request needs. The log
+      prints what the session grants, e.g.
+      `browser session grants: mail=yes calendar=yes files=yes send=no`.
+      Whatever shows `no` won't work for that account (commonly sending mail);
+      the session also needs an occasional re-sign-in (press `r`). Accounts in
+      this mode show as `m365·b` in the status panel.
 - **Re-authenticate** (`r`): when a refresh fails (password change, revoked
   consent, expired refresh token) the account turns `needs_reauth` and the app
   pops up a prompt offering to open the login browser. You can postpone it and

@@ -86,7 +86,7 @@ class EmailTools:
         limit = max(1, min(limit, 100))
 
         def run(a: Account):
-            return self.manager.provider(a).list_messages(self.manager.api(a), unread_only, limit, query)
+            return self.manager.provider(a).list_messages(self.manager.api(a, "mail"), unread_only, limit, query)
 
         msgs, errors = self._fan_out(account, run)
         msgs.sort(key=lambda m: m.get("date", ""), reverse=True)
@@ -94,23 +94,23 @@ class EmailTools:
 
     def get_message(self, account, message_id, max_chars) -> dict[str, Any]:
         a = self.manager.get(account)
-        return _tag(a, self.manager.provider(a).get_message(self.manager.api(a), message_id, max_chars))
+        return _tag(a, self.manager.provider(a).get_message(self.manager.api(a, "mail"), message_id, max_chars))
 
     def send_email(self, account, to, subject, body, cc, bcc) -> dict[str, Any]:
         a = self.manager.get(account)
-        res = self.manager.provider(a).send_message(self.manager.api(a), to, subject, body, cc, bcc)
+        res = self.manager.provider(a).send_message(self.manager.api(a, "mail_send"), to, subject, body, cc, bcc)
         log.info("MCP: sent email from %s to %s: %s", a.label, ", ".join(to), subject)
         return _tag(a, res)
 
     def reply_to_email(self, account, message_id, body, reply_all) -> dict[str, Any]:
         a = self.manager.get(account)
-        res = self.manager.provider(a).reply(self.manager.api(a), message_id, body, reply_all)
+        res = self.manager.provider(a).reply(self.manager.api(a, "mail_send"), message_id, body, reply_all)
         log.info("MCP: replied from %s to message %s", a.label, message_id)
         return _tag(a, res)
 
     def mark_read(self, account, message_id, read) -> dict[str, Any]:
         a = self.manager.get(account)
-        return _tag(a, self.manager.provider(a).set_read(self.manager.api(a), message_id, read))
+        return _tag(a, self.manager.provider(a).set_read(self.manager.api(a, "mail"), message_id, read))
 
     def check_new_mail(self, account) -> dict[str, Any]:
         self.poller.check(account)
@@ -129,7 +129,7 @@ class EmailTools:
         end_dt = _parse_dt(end) if end else now + timedelta(days=days_ahead)
 
         def run(a: Account):
-            return self.manager.provider(a).list_events(self.manager.api(a), start_dt, end_dt, limit)
+            return self.manager.provider(a).list_events(self.manager.api(a, "calendar"), start_dt, end_dt, limit)
 
         events, errors = self._fan_out(account, run)
         events.sort(key=lambda e: e.get("start") or "")
@@ -138,7 +138,7 @@ class EmailTools:
     def create_event(self, account, subject, start, end, timezone_name, location, body, attendees) -> dict[str, Any]:
         a = self.manager.get(account)
         res = self.manager.provider(a).create_event(
-            self.manager.api(a), subject, start, end, timezone_name, location, body, attendees
+            self.manager.api(a, "calendar_write"), subject, start, end, timezone_name, location, body, attendees
         )
         log.info("MCP: created event '%s' on %s", subject, a.label)
         return _tag(a, res)

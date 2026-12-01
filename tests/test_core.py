@@ -245,7 +245,7 @@ def test_browser_session_account(tmp_path):
         def login_interactive(self, profile_dir, timeout, label="account"):
             self.logged.append(label)
             profile_dir.mkdir(parents=True, exist_ok=True)
-        def get_token(self, account):
+        def get_token(self, account, capability="any"):
             return "browsertok"
         def invalidate(self, account_id):
             pass
@@ -277,7 +277,7 @@ def test_browser_session_expiry_flags_reauth(tmp_path):
     from email_mcp.browser import BrowserAuthError
 
     class DeadBroker:
-        def get_token(self, account):
+        def get_token(self, account, capability="any"):
             raise BrowserAuthError("session expired")
         def invalidate(self, account_id):
             pass
@@ -291,6 +291,47 @@ def test_browser_session_expiry_flags_reauth(tmp_path):
     with pytest.raises(_oauth.ReauthRequired):
         mgr.api(acct)
     assert acct.state == STATE_NEEDS_REAUTH and flagged == [acct]
+
+
+def test_broker_token_pool_selects_by_capability(tmp_path):
+    import base64 as _b64
+    import json as _json
+    import time as _time
+
+    from email_mcp.browser import GraphTokenBroker, _Token
+
+    def mk(scopes):
+        p = _b64.urlsafe_b64encode(_json.dumps({"exp": int(_time.time()) + 3600, "scp": scopes}).encode())
+        return "h." + p.decode().rstrip("=") + ".s"
+
+    files_t = mk("Files.ReadWrite.All Sites.ReadWrite.All Calendars.Read")
+    mail_t = mk("Mail.ReadWrite Mail.Send Calendars.Read")
+    broker = GraphTokenBroker(Settings(data_dir=tmp_path))
+    broker._add("a1", [_Token(files_t), _Token(mail_t)])
+
+    class Acct:
+        id = "a1"
+        label = "x"
+
+    # Pool already has suitable tokens, so no browser is launched.
+    assert broker.get_token(Acct(), "files") == files_t
+    assert broker.get_token(Acct(), "mail") == mail_t
+    assert broker.get_token(Acct(), "mail_send") == mail_t
+    assert broker.get_token(Acct(), "files") in (files_t,)
+    # Calendars.Read grants calendar read but not calendar_write.
+    assert broker.capabilities("a1") == {"mail", "mail_send", "calendar", "files"}
+
+    # A capability with no matching scope and no usable profile surfaces an error
+    # rather than silently returning a wrong-scoped token.
+    broker2 = GraphTokenBroker(Settings(data_dir=tmp_path))
+    broker2._add("a2", [_Token(files_t)])
+
+    class Acct2:
+        id = "a2"
+        label = "y"
+
+    with pytest.raises(Exception):
+        broker2.get_token(Acct2(), "mail")
 
 
 def test_jwt_helpers():
