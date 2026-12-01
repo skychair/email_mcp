@@ -27,6 +27,7 @@ class Poller:
         self.next_check: float = time.time()
         self._wake = threading.Event()
         self._stop = threading.Event()
+        self._check_now = False
         self._lock = threading.Lock()
         self._seen: dict[str, set[str]] = {}
         self._new: deque[dict[str, Any]] = deque(maxlen=500)
@@ -41,21 +42,31 @@ class Poller:
 
     def trigger(self) -> None:
         """Request an immediate check of all accounts."""
+        self._check_now = True
         self._wake.set()
 
     def set_interval(self, seconds: int) -> None:
         self.interval = max(30, seconds)
         self.next_check = time.time() + self.interval
-        log.info("Poll interval set to %ss", self.interval)
+        # Wake the loop so it re-sleeps for the new interval right away, instead
+        # of finishing the old (possibly much longer) sleep first.
+        self._wake.set()
+        log.info("Poll interval set to %ss; next check in %ss", self.interval, self.interval)
 
     def _run(self) -> None:
         while not self._stop.is_set():
             delay = max(0.0, self.next_check - time.time())
-            woke = self._wake.wait(timeout=delay)
+            self._wake.wait(timeout=delay)
             self._wake.clear()
             if self._stop.is_set():
                 break
-            if self.paused and not woke:
+            check_now = self._check_now
+            self._check_now = False
+            # Woken early only to recompute the schedule (e.g. interval changed):
+            # reschedule without checking.
+            if not check_now and time.time() < self.next_check:
+                continue
+            if self.paused and not check_now:
                 self.next_check = time.time() + self.interval
                 continue
             try:

@@ -370,6 +370,34 @@ def test_browser_mail_routes_to_scraper(tmp_path):
     assert not mgr.mail_scraped(Account("b", "m365", "O", "o@x.com"))  # OAuth account
 
 
+def test_set_interval_reschedules_without_checking(tmp_path):
+    import time as _time
+
+    from email_mcp.accounts import AccountManager
+    from email_mcp.poller import Poller
+
+    mgr = AccountManager(Settings(data_dir=tmp_path), http=httpx.Client())
+    poller = Poller(mgr, interval=1000)
+    checks = {"n": 0}
+    real = poller.check
+    poller.check = lambda ref=None: (checks.__setitem__("n", checks["n"] + 1), real(ref))[1]
+    poller.start()
+    try:
+        _time.sleep(0.5)  # startup does one check, then sleeps for `interval`
+        assert checks["n"] == 1
+
+        poller.set_interval(60)  # must reschedule promptly, not run a check
+        _time.sleep(0.4)
+        assert checks["n"] == 1
+        assert poller.next_check <= _time.time() + 61
+
+        poller.trigger()  # explicit check-now still runs a check
+        _time.sleep(0.4)
+        assert checks["n"] == 2
+    finally:
+        poller.stop()
+
+
 def test_poller_detects_new_mail(tmp_path):
     from email_mcp.accounts import Account, AccountManager
     from email_mcp.poller import Poller
