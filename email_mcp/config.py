@@ -16,6 +16,19 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXPORTS = PROJECT_ROOT / "exports"
 
 
+# Values shipped in exports.example; treat them as "not configured".
+PLACEHOLDER_VALUES = {
+    "00000000-0000-0000-0000-000000000000",
+    "1234567890-abcdefg.apps.googleusercontent.com",
+    "GOCSPX-xxxxxxxxxxxxxxxxxxxxxxxx",
+}
+
+
+def is_real(value: str) -> bool:
+    """True if a credential is set and isn't the exports.example placeholder."""
+    return bool(value) and value not in PLACEHOLDER_VALUES
+
+
 class ConfigError(Exception):
     """Raised when required configuration is missing or invalid."""
 

@@ -8,7 +8,7 @@ from email.message import EmailMessage
 from email.utils import getaddresses
 from typing import TYPE_CHECKING, Any
 
-from email_mcp.config import ConfigError, Settings
+from email_mcp.config import ConfigError, Settings, is_real
 from email_mcp.oauth import OAuthConfig
 from email_mcp.providers.base import Provider, html_to_text, iso_utc
 
@@ -102,10 +102,11 @@ class GoogleProvider(Provider):
     display_name = "Google (Gmail / Calendar)"
 
     def is_configured(self, settings: Settings) -> bool:
-        return bool(settings.google_client_id and settings.google_client_secret)
+        return is_real(settings.google_client_id) and is_real(settings.google_client_secret)
 
     def config_hint(self) -> str:
-        return "Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in exports (see exports.example)"
+        return ("GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET in exports are missing or still placeholders. Create a "
+                "Desktop-app OAuth client in Google Cloud (see exports.example), put its values in exports, then restart.")
 
     def oauth_config(self, settings: Settings) -> OAuthConfig:
         if not self.is_configured(settings):

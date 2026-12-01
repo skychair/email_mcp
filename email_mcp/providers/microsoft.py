@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from email_mcp.config import ConfigError, Settings
+from email_mcp.config import ConfigError, Settings, is_real
 from email_mcp.oauth import OAuthConfig
 from email_mcp.providers.base import Provider, iso_utc
 
@@ -92,10 +92,11 @@ class MicrosoftProvider(Provider):
     display_name = "Microsoft 365 / Outlook"
 
     def is_configured(self, settings: Settings) -> bool:
-        return bool(settings.ms_client_id)
+        return is_real(settings.ms_client_id)
 
     def config_hint(self) -> str:
-        return "Set MS_CLIENT_ID (and optionally MS_TENANT) in exports (see exports.example)"
+        return ("MS_CLIENT_ID in exports is missing or still the placeholder. Register an app in Microsoft Entra "
+                "(see exports.example) and put its Application (client) ID in exports, then restart.")
 
     def oauth_config(self, settings: Settings) -> OAuthConfig:
         if not self.is_configured(settings):

@@ -133,3 +133,14 @@ def test_refresh_success_and_api_retry(tmp_path):
     assert mgr.provider(acct).unread_count(mgr.api(acct)) == 4
     assert calls == {"token": 2, "api": 2}
     assert acct.tokens["refresh_token"] == "r" and acct.tokens["expires_at"] > time.time()
+
+
+def test_placeholder_credentials_not_configured():
+    from email_mcp.config import PROJECT_ROOT
+    from email_mcp.providers import PROVIDERS
+
+    example = Settings.from_env(parse_exports(PROJECT_ROOT / "exports.example"))
+    assert not any(p.is_configured(example) for p in PROVIDERS.values())
+    real = Settings(ms_client_id="3f1c2a9e-1111-2222-3333-444455556666", google_client_id="x.apps.googleusercontent.com",
+                    google_client_secret="GOCSPX-real")
+    assert all(p.is_configured(real) for p in PROVIDERS.values())
