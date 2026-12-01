@@ -1,0 +1,135 @@
+import base64
+import hashlib
+import json
+import time
+
+import httpx
+import pytest
+
+from email_mcp import oauth
+from email_mcp.accounts import STATE_NEEDS_REAUTH, Account, AccountManager
+from email_mcp.config import Settings, parse_exports
+from email_mcp.providers.google import extract_body
+from email_mcp.providers.microsoft import _graph_time
+
+
+def test_parse_exports(tmp_path):
+    f = tmp_path / "exports"
+    f.write_text(
+        "# comment\n"
+        "export GOOGLE_CLIENT_ID=abc.apps.googleusercontent.com\n"
+        'export MS_TENANT="common"  # trailing comment\n'
+        "MCP_PORT=9000\n"
+        "not a line\n"
+    )
+    env = parse_exports(f)
+    assert env == {"GOOGLE_CLIENT_ID": "abc.apps.googleusercontent.com", "MS_TENANT": "common", "MCP_PORT": "9000"}
+    s = Settings.from_env(env)
+    assert s.mcp_port == 9000 and s.mcp_url == "http://127.0.0.1:9000/mcp"
+
+
+def test_exports_example_parses():
+    from email_mcp.config import PROJECT_ROOT
+
+    env = parse_exports(PROJECT_ROOT / "exports.example")
+    Settings.from_env(env)  # must not raise
+    assert "MS_CLIENT_ID" in env and "GOOGLE_CLIENT_ID" in env
+
+
+def test_pkce_and_redirect_parsing():
+    verifier, challenge = oauth.pkce_pair()
+    expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    assert challenge == expected and 43 <= len(verifier) <= 128
+    assert oauth.parse_redirect("http://localhost:8765/?code=xyz&state=s1", "s1") == "xyz"
+    with pytest.raises(oauth.OAuthError):
+        oauth.parse_redirect("http://localhost:8765/?code=xyz&state=bad", "s1")
+    with pytest.raises(oauth.AuthCancelled):
+        oauth.parse_redirect("http://localhost:8765/?error=access_denied&state=s1", "s1")
+
+
+def _b64(s):
+    return base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
+
+
+def test_gmail_extract_body():
+    payload = {
+        "mimeType": "multipart/mixed",
+        "parts": [
+            {"mimeType": "multipart/alternative", "parts": [
+                {"mimeType": "text/plain", "body": {"data": _b64("hello plain")}},
+                {"mimeType": "text/html", "body": {"data": _b64("<p>hello html</p>")}},
+            ]},
+            {"mimeType": "application/pdf", "filename": "a.pdf", "body": {"size": 10, "attachmentId": "x"}},
+        ],
+    }
+    body, atts = extract_body(payload)
+    assert body == "hello plain"
+    assert atts == [{"filename": "a.pdf", "mime_type": "application/pdf", "size": 10}]
+    body, _ = extract_body({"mimeType": "text/html", "body": {"data": _b64("<b>Hi</b><br>there &amp; you")}})
+    assert body == "Hi\nthere & you"
+
+
+def test_graph_time():
+    assert _graph_time({"dateTime": "2026-12-01T10:00:00.0000000", "timeZone": "UTC"}) == "2026-12-01T10:00:00Z"
+
+
+def _settings(tmp_path):
+    return Settings(data_dir=tmp_path, ms_client_id="cid", google_client_id="g", google_client_secret="s")
+
+
+def test_store_roundtrip_and_resolution(tmp_path):
+    mgr = AccountManager(_settings(tmp_path))
+    a = Account(id="a1", provider="m365", label="work", email="me@corp.com", tokens={"refresh_token": "r"})
+    b = Account(id="b2", provider="m365", label="work2", email="me@other.com")
+    c = Account(id="c3", provider="google", label="home", email="me@gmail.com")
+    for acct in (a, b, c):
+        mgr._accounts[acct.id] = acct
+    mgr.save()
+    assert oct(mgr.settings.accounts_file.stat().st_mode & 0o777) == "0o600"
+    mgr2 = AccountManager(_settings(tmp_path))
+    assert {x.id for x in mgr2.list()} == {"a1", "b2", "c3"}
+    assert mgr2.get("WORK").id == "a1"
+    assert mgr2.get("me@gmail.com").id == "c3"
+    assert mgr2.get("b2").label == "work2"
+    with pytest.raises(ValueError):
+        mgr2.get("nope")
+    assert mgr2._unique_label("work") == "work-2"
+
+
+def test_refresh_failure_flags_reauth(tmp_path):
+    def handler(request):
+        return httpx.Response(400, json={"error": "invalid_grant", "error_description": "expired"})
+
+    mgr = AccountManager(_settings(tmp_path), http=httpx.Client(transport=httpx.MockTransport(handler)))
+    acct = Account(id="a1", provider="m365", label="work", tokens={"refresh_token": "r", "expires_at": 0})
+    mgr._accounts["a1"] = acct
+    flagged = []
+    mgr.on_reauth_needed(flagged.append)
+    with pytest.raises(oauth.ReauthRequired):
+        mgr.access_token(acct)
+    assert acct.state == STATE_NEEDS_REAUTH and flagged == [acct]
+    saved = json.loads(mgr.settings.accounts_file.read_text())
+    assert saved["accounts"][0]["needs_reauth"] is True
+    with pytest.raises(oauth.ReauthRequired):  # no second notification
+        mgr.access_token(acct)
+    assert len(flagged) == 1
+
+
+def test_refresh_success_and_api_retry(tmp_path):
+    calls = {"token": 0, "api": 0}
+
+    def handler(request):
+        if "oauth2" in request.url.path:
+            calls["token"] += 1
+            return httpx.Response(200, json={"access_token": f"t{calls['token']}", "expires_in": 3600})
+        calls["api"] += 1
+        if request.headers["authorization"] == "Bearer t1":
+            return httpx.Response(401, json={"error": {"message": "expired"}})
+        return httpx.Response(200, json={"unreadItemCount": 4})
+
+    mgr = AccountManager(_settings(tmp_path), http=httpx.Client(transport=httpx.MockTransport(handler)))
+    acct = Account(id="a1", provider="m365", label="work", tokens={"refresh_token": "r", "expires_at": 0})
+    mgr._accounts["a1"] = acct
+    assert mgr.provider(acct).unread_count(mgr.api(acct)) == 4
+    assert calls == {"token": 2, "api": 2}
+    assert acct.tokens["refresh_token"] == "r" and acct.tokens["expires_at"] > time.time()

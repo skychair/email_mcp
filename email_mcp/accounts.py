@@ -1,0 +1,346 @@
+"""Account storage, token refresh and re-authentication."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import httpx
+
+from email_mcp import oauth
+from email_mcp.config import Settings
+from email_mcp.providers import ApiError, Provider, get_provider
+
+log = logging.getLogger(__name__)
+
+STATE_OK = "ok"
+STATE_NEEDS_REAUTH = "needs_reauth"
+STATE_AUTHENTICATING = "authenticating"
+STATE_ERROR = "error"
+
+
+@dataclass
+class Account:
+    id: str
+    provider: str
+    label: str
+    email: str = ""
+    tokens: dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+    # Runtime-only state (needs_reauth is persisted so it survives restarts).
+    state: str = STATE_OK
+    state_detail: str = ""
+    unread: int | None = None
+    last_check: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "provider": self.provider,
+            "label": self.label,
+            "email": self.email,
+            "tokens": self.tokens,
+            "created_at": self.created_at,
+            "needs_reauth": self.state == STATE_NEEDS_REAUTH,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Account":
+        acct = cls(
+            id=d["id"],
+            provider=d["provider"],
+            label=d.get("label") or d["id"],
+            email=d.get("email", ""),
+            tokens=d.get("tokens", {}),
+            created_at=d.get("created_at", time.time()),
+        )
+        if d.get("needs_reauth"):
+            acct.state = STATE_NEEDS_REAUTH
+            acct.state_detail = "re-authentication required"
+        return acct
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "provider": self.provider,
+            "email": self.email,
+            "state": self.state,
+            "state_detail": self.state_detail,
+            "unread": self.unread,
+            "last_check": self.last_check,
+        }
+
+    @property
+    def display(self) -> str:
+        return f"{self.label} [{self.provider}] {self.email}".strip()
+
+
+class AccountApi:
+    """Authenticated HTTP helper bound to one account (refreshes on 401)."""
+
+    def __init__(self, manager: "AccountManager", account: Account):
+        self.manager = manager
+        self.account = account
+
+    def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        for attempt in range(2):
+            token = self.manager.access_token(self.account, force_refresh=attempt > 0)
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", **kwargs.get("headers", {})}
+            req = {k: v for k, v in kwargs.items() if k != "headers"}
+            try:
+                resp = self.manager.http.request(method, url, headers=headers, **req)
+            except httpx.HTTPError as exc:
+                raise ApiError(0, f"network error: {exc}") from exc
+            if resp.status_code == 401 and attempt == 0:
+                continue
+            if resp.status_code >= 400:
+                try:
+                    err = resp.json().get("error", {})
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                except ValueError:
+                    msg = resp.text[:300]
+                raise ApiError(resp.status_code, msg or resp.reason_phrase)
+            if resp.status_code == 204 or not resp.content:
+                return {}
+            try:
+                return resp.json()
+            except ValueError:
+                return {}
+        raise ApiError(401, "unauthorized")
+
+    def get(self, url: str, **kw: Any) -> Any:
+        return self.request("GET", url, **kw)
+
+    def post(self, url: str, **kw: Any) -> Any:
+        return self.request("POST", url, **kw)
+
+    def patch(self, url: str, **kw: Any) -> Any:
+        return self.request("PATCH", url, **kw)
+
+
+class AccountManager:
+    def __init__(self, settings: Settings, http: httpx.Client | None = None):
+        self.settings = settings
+        self.http = http or httpx.Client(timeout=30.0)
+        self._lock = threading.RLock()
+        self._refresh_locks: dict[str, threading.Lock] = {}
+        self._auth_lock = threading.Lock()
+        self._accounts: dict[str, Account] = {}
+        self._reauth_listeners: list[Callable[[Account], None]] = []
+        self._change_listeners: list[Callable[[], None]] = []
+        self.load()
+
+    # ----------------------------------------------------------- persistence
+    def load(self) -> None:
+        path = self.settings.accounts_file
+        if not path.exists():
+            return
+        data = json.loads(path.read_text())
+        with self._lock:
+            self._accounts = {d["id"]: Account.from_dict(d) for d in data.get("accounts", [])}
+        log.info("Loaded %d account(s) from %s", len(self._accounts), path)
+
+    def save(self) -> None:
+        path = self.settings.accounts_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        with self._lock:
+            payload = {"version": 1, "accounts": [a.to_dict() for a in self._accounts.values()]}
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".accounts-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w") as fh:
+                json.dump(payload, fh, indent=2)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+
+    # --------------------------------------------------------------- events
+    def on_reauth_needed(self, cb: Callable[[Account], None]) -> None:
+        self._reauth_listeners.append(cb)
+
+    def on_change(self, cb: Callable[[], None]) -> None:
+        self._change_listeners.append(cb)
+
+    def _changed(self) -> None:
+        for cb in self._change_listeners:
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                log.exception("change listener failed")
+
+    def _flag_reauth(self, account: Account, reason: str) -> None:
+        first = account.state != STATE_NEEDS_REAUTH
+        account.state = STATE_NEEDS_REAUTH
+        account.state_detail = reason
+        self.save()
+        if first:
+            log.warning("Account %s needs re-authentication: %s", account.display, reason)
+            for cb in self._reauth_listeners:
+                try:
+                    cb(account)
+                except Exception:  # noqa: BLE001
+                    log.exception("reauth listener failed")
+            self._changed()
+
+    # -------------------------------------------------------------- queries
+    def list(self) -> list[Account]:
+        with self._lock:
+            return sorted(self._accounts.values(), key=lambda a: (a.provider, a.created_at))
+
+    def get(self, ref: str) -> Account:
+        """Resolve an account by id, label or email (case-insensitive)."""
+        ref_l = ref.strip().lower()
+        with self._lock:
+            if ref in self._accounts:
+                return self._accounts[ref]
+            matches = [a for a in self._accounts.values() if ref_l in (a.label.lower(), a.email.lower())]
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
+            known = ", ".join(f"{a.label} ({a.email or a.id})" for a in self.list()) or "none"
+            raise ValueError(f"No account matches {ref!r}. Known accounts: {known}")
+        raise ValueError(f"{ref!r} is ambiguous; use the account id ({', '.join(a.id for a in matches)})")
+
+    def select(self, ref: str | None) -> list[Account]:
+        return [self.get(ref)] if ref else self.list()
+
+    def provider(self, account: Account) -> Provider:
+        return get_provider(account.provider)
+
+    def api(self, account: Account) -> AccountApi:
+        return AccountApi(self, account)
+
+    # --------------------------------------------------------------- tokens
+    def _refresh_lock(self, account_id: str) -> threading.Lock:
+        with self._lock:
+            return self._refresh_locks.setdefault(account_id, threading.Lock())
+
+    def access_token(self, account: Account, force_refresh: bool = False) -> str:
+        if account.state == STATE_NEEDS_REAUTH:
+            raise oauth.ReauthRequired(
+                f"Account {account.label} ({account.email}) needs re-authentication. "
+                "Use 'Re-authenticate account' in the email_mcp app."
+            )
+        with self._refresh_lock(account.id):
+            tok = account.tokens
+            if not force_refresh and tok.get("access_token") and tok.get("expires_at", 0) - 60 > time.time():
+                return tok["access_token"]
+            refresh = tok.get("refresh_token")
+            if not refresh:
+                self._flag_reauth(account, "no refresh token stored")
+                raise oauth.ReauthRequired(f"Account {account.label} needs re-authentication")
+            cfg = self.provider(account).oauth_config(self.settings)
+            try:
+                new = oauth.refresh_tokens(self.http, cfg, refresh)
+            except oauth.ReauthRequired as exc:
+                self._flag_reauth(account, str(exc))
+                raise
+            account.tokens = {**tok, **new}
+            if account.state == STATE_ERROR:
+                account.state, account.state_detail = STATE_OK, ""
+            self.save()
+            log.debug("Refreshed access token for %s", account.display)
+            return account.tokens["access_token"]
+
+    # ------------------------------------------------------- interactive auth
+    def _login(self, provider: Provider, profile_id: str, login_hint: str | None) -> dict:
+        cfg = provider.oauth_config(self.settings)
+        if not self._auth_lock.acquire(blocking=False):
+            raise oauth.OAuthError("Another login is already in progress; finish or close that browser first")
+        try:
+            return oauth.interactive_login(
+                self.http,
+                cfg,
+                self.settings.profiles_dir / profile_id,
+                channel=self.settings.browser_channel,
+                timeout=self.settings.auth_timeout,
+                login_hint=login_hint,
+            )
+        finally:
+            self._auth_lock.release()
+
+    def add_account(self, provider_key: str, label: str) -> Account:
+        provider = get_provider(provider_key)
+        acct_id = uuid.uuid4().hex[:8]
+        label = self._unique_label(label.strip() or f"{provider_key}-{acct_id}")
+        try:
+            tokens = self._login(provider, acct_id, None)
+            account = Account(id=acct_id, provider=provider_key, label=label, tokens=tokens)
+            account.email = provider.identity(self.api(account))
+        except BaseException:
+            shutil.rmtree(self.settings.profiles_dir / acct_id, ignore_errors=True)
+            raise
+        with self._lock:
+            dup = next(
+                (a for a in self._accounts.values()
+                 if a.provider == provider_key and a.email and a.email.lower() == account.email.lower()),
+                None,
+            )
+            if dup:
+                shutil.rmtree(self.settings.profiles_dir / acct_id, ignore_errors=True)
+                dup.tokens = tokens
+                dup.state, dup.state_detail = STATE_OK, ""
+                self.save()
+                log.warning("%s is already configured as '%s'; refreshed its tokens instead", account.email, dup.label)
+                self._changed()
+                return dup
+            self._accounts[acct_id] = account
+        self.save()
+        log.info("Added account %s", account.display)
+        self._changed()
+        return account
+
+    def reauthenticate(self, ref: str) -> Account:
+        account = self.get(ref)
+        provider = self.provider(account)
+        previous = account.state
+        account.state, account.state_detail = STATE_AUTHENTICATING, "waiting for browser login"
+        self._changed()
+        try:
+            tokens = self._login(provider, account.id, account.email or None)
+            probe = Account(id=account.id, provider=account.provider, label=account.label, tokens=tokens)
+            email = provider.identity(self.api(probe))
+        except BaseException as exc:
+            account.state = previous if previous != STATE_AUTHENTICATING else STATE_NEEDS_REAUTH
+            account.state_detail = f"re-auth failed: {exc}"
+            self._changed()
+            raise
+        if account.email and email and email.lower() != account.email.lower():
+            log.warning("Re-auth for %s logged in as %s; account email updated", account.email, email)
+        account.email = email or account.email
+        account.tokens = tokens
+        account.state, account.state_detail = STATE_OK, ""
+        self.save()
+        log.info("Re-authenticated %s", account.display)
+        self._changed()
+        return account
+
+    def remove(self, ref: str) -> Account:
+        account = self.get(ref)
+        with self._lock:
+            self._accounts.pop(account.id, None)
+        self.save()
+        shutil.rmtree(self.settings.profiles_dir / account.id, ignore_errors=True)
+        log.info("Removed account %s", account.display)
+        self._changed()
+        return account
+
+    def _unique_label(self, label: str) -> str:
+        existing = {a.label.lower() for a in self.list()}
+        candidate, n = label, 2
+        while candidate.lower() in existing:
+            candidate = f"{label}-{n}"
+            n += 1
+        return candidate

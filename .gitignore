@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# email_mcp
+# Local secrets / configuration (see exports.example)
+exports
+# Claude Code local state
+.claude/
+# Local runtime data (tokens, browser profiles) if DATA_DIR points inside the repo
+data/

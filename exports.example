@@ -1,0 +1,63 @@
+# email_mcp configuration
+# -----------------------
+# Copy this file to `exports` (which is git-ignored) and fill in your values:
+#
+#     cp exports.example exports
+#
+# The app reads `exports` automatically on start-up. You can also `source exports`
+# in your shell; variables already set in the environment win over the file.
+
+# --- Microsoft 365 / Outlook.com (Microsoft Entra app registration) ---------
+# Azure portal -> Microsoft Entra ID -> App registrations -> New registration
+#   * Supported account types: "Accounts in any organizational directory and
+#     personal Microsoft accounts" (or narrower, to match MS_TENANT below)
+#   * Platform: "Mobile and desktop applications", redirect URI:
+#         http://localhost:8765/
+#     (the port must match OAUTH_REDIRECT_PORT)
+#   * Authentication -> "Allow public client flows": Yes
+#   * API permissions (Microsoft Graph, delegated): offline_access, openid,
+#     profile, email, User.Read, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite
+export MS_CLIENT_ID="00000000-0000-0000-0000-000000000000"
+# "common" (work + personal), "organizations" (work/school only),
+# "consumers" (personal only) or a specific tenant id / domain.
+export MS_TENANT="common"
+# Only needed if you registered a confidential "Web" client instead of a public one.
+# export MS_CLIENT_SECRET=""
+
+# --- Google (Gmail / Google Calendar) ----------------------------------------
+# Google Cloud console -> APIs & Services:
+#   * Enable "Gmail API" and "Google Calendar API"
+#   * OAuth consent screen: add the scopes gmail.modify and calendar, and add
+#     each Google account you will use as a test user (while in "Testing")
+#   * Credentials -> Create credentials -> OAuth client ID -> "Desktop app"
+#     (desktop clients accept http://127.0.0.1:<any port>/ automatically)
+export GOOGLE_CLIENT_ID="1234567890-abcdefg.apps.googleusercontent.com"
+export GOOGLE_CLIENT_SECRET="GOCSPX-xxxxxxxxxxxxxxxxxxxxxxxx"
+
+# --- OAuth / browser ----------------------------------------------------------
+# Loopback port used for the OAuth redirect (intercepted by Playwright; nothing
+# actually listens on it). Must match the redirect URI registered above.
+export OAUTH_REDIRECT_PORT=8765
+# Seconds to wait for you to finish logging in before giving up.
+export AUTH_TIMEOUT_SECONDS=300
+# Optional: use an installed browser instead of Playwright's bundled Chromium.
+# Google sometimes blocks sign-in from the bundled Chromium; "chrome" or
+# "msedge" usually works. Leave empty for the bundled Chromium.
+export PLAYWRIGHT_BROWSER_CHANNEL=""
+
+# --- MCP server ---------------------------------------------------------------
+# Streamable HTTP endpoint will be http://MCP_HOST:MCP_PORT/mcp
+export MCP_HOST="127.0.0.1"
+export MCP_PORT=8750
+# Optional shared secret. When set, clients must send
+# "Authorization: Bearer <token>". Generate one with:
+#     python -c "import secrets; print(secrets.token_urlsafe(32))"
+export MCP_AUTH_TOKEN=""
+
+# --- App behaviour ------------------------------------------------------------
+# Seconds between automatic new-mail checks (minimum 30).
+export POLL_INTERVAL_SECONDS=300
+# Where account tokens (accounts.json, mode 600), browser profiles and the log
+# file are stored. Defaults to ~/.local/share/email_mcp
+# export EMAIL_MCP_DATA_DIR="$HOME/.local/share/email_mcp"
+export LOG_LEVEL="INFO"
