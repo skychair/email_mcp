@@ -15,13 +15,23 @@
 #
 # Notes:
 #   * Personal Microsoft accounts and most work/school accounts work as-is.
-#   * Some organizations restrict user consent or block this client; there the
-#     first login shows "Need admin approval" and a tenant admin must approve it
-#     (or you register your own app and set MS_CLIENT_ID below).
+#   * Mail and calendar use only user-consentable scopes, so sign-in needs no
+#     admin approval. OneDrive and SharePoint files are read through your own
+#     signed-in browser session (no admin approval, no extra consent) — nothing
+#     to configure for that.
+#   * Some organizations still restrict user consent or block this client; there
+#     the first login shows "Need admin approval" and a tenant admin must approve
+#     it (or you register your own app and set MS_CLIENT_ID below).
 export MS_CLIENT_ID=""
 # "common" (work + personal), "organizations" (work/school only),
 # "consumers" (personal only) or a specific tenant id / domain.
 export MS_TENANT="common"
+#
+# Advanced / optional: request OneDrive & SharePoint scopes at login so files go
+# through Microsoft Graph instead of the browser session. Only do this if your
+# tenant lets users consent to these (otherwise login hits "Need admin approval"
+# and you should leave this empty to use the browser-session method).
+# export MS_EXTRA_SCOPES="Files.Read.All Sites.Read.All"
 #
 # Optional: use your OWN Entra app registration instead of the built-in client.
 #   Azure portal -> Microsoft Entra ID -> App registrations -> New registration
@@ -30,8 +40,8 @@ export MS_TENANT="common"
 #       (the port must match OAUTH_REDIRECT_PORT)
 #     * Authentication -> "Allow public client flows": Yes
 #     * API permissions (Microsoft Graph, delegated): offline_access, openid,
-#       profile, email, User.Read, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite,
-#       Files.Read.All, Sites.Read.All  (the last two are for OneDrive / SharePoint)
+#       profile, email, User.Read, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite
+#       (add Files.Read.All, Sites.Read.All only if you also set MS_EXTRA_SCOPES)
 #   Then set MS_CLIENT_ID to the Application (client) ID. A client secret is only
 #   needed for a confidential "Web" app registration.
 # export MS_CLIENT_SECRET=""

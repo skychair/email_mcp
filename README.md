@@ -217,6 +217,15 @@ The file tools (OneDrive and SharePoint document libraries) are **read-only** an
 pair per file — pass the same `drive_id` and `account` back to read it. Use
 `drive_id="shared"` in `list_files` for files others have shared with you.
 
+**No admin approval needed.** The Graph scopes for files (`Files.Read.All`,
+`Sites.Read.All`) require admin consent in many tenants, so by default the app
+does **not** request them at sign-in. Instead, file tools reuse your own
+signed-in browser session (per account, headless) to obtain a short-lived Graph
+token the Microsoft web apps already use — the same access you have in your
+browser, with no admin approval and no extra consent. If your tenant does allow
+users to consent to those scopes, you can set `MS_EXTRA_SCOPES="Files.Read.All
+Sites.Read.All"` in `exports` to use Graph directly instead.
+
 `account` arguments accept the account id, label or email address. Results
 from multi-account tools are tagged with `account_id`/`account` and include a
 per-account `errors` list, so one broken account never hides the others.
@@ -240,10 +249,9 @@ per-account `errors` list, so one broken account never hides the others.
   applications" in the Entra app.
 - **`AADSTS7000218` / client secret required**: enable "Allow public client
   flows" in the Entra app's Authentication page, or set `MS_CLIENT_SECRET`.
-- **File tools say "needs re-authentication" or return a permission error**:
-  OneDrive/SharePoint access was added after you first signed in, so existing
-  Microsoft 365 accounts need new consent. Press `r` in the app to
-  re-authenticate them (you'll be asked to approve the file permissions).
+- **File tools report the browser session expired**: the saved session that
+  backs OneDrive/SharePoint access timed out. Press `r` in the app to
+  re-authenticate the account, which refreshes the browser session too.
   SharePoint shared libraries require a work/school account; personal Microsoft
   accounts have OneDrive only.
 - **Google refresh tokens expire after 7 days**: that happens while the OAuth

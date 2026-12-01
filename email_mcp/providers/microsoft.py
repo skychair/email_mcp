@@ -14,6 +14,11 @@ if TYPE_CHECKING:
 
 GRAPH = "https://graph.microsoft.com/v1.0"
 
+# Base delegated scopes. These are user-consentable in typical tenants, so sign
+# in needs no admin approval. File scopes (Files.Read.All / Sites.Read.All) are
+# deliberately NOT here: they trigger admin approval in many tenants. Files are
+# read with a token captured from the user's own browser session instead (see
+# email_mcp/browser.py). Advanced users can re-add them via MS_EXTRA_SCOPES.
 SCOPES = [
     "offline_access",
     "openid",
@@ -23,8 +28,6 @@ SCOPES = [
     "Mail.ReadWrite",
     "Mail.Send",
     "Calendars.ReadWrite",
-    "Files.Read.All",  # OneDrive + files shared with the user + SharePoint libraries
-    "Sites.Read.All",  # SharePoint sites / shared document libraries
 ]
 
 MSG_SELECT = "id,conversationId,subject,from,toRecipients,receivedDateTime,bodyPreview,isRead,hasAttachments"
@@ -139,7 +142,7 @@ class MicrosoftProvider(Provider):
             token_url=f"{base}/token",
             client_id=settings.ms_client_id,
             client_secret=settings.ms_client_secret,
-            scopes=SCOPES,
+            scopes=SCOPES + [s for s in settings.ms_extra_scopes if s not in SCOPES],
             redirect_uri=f"http://localhost:{settings.oauth_redirect_port}/",
             extra_auth_params={"prompt": "select_account"},
             send_scope_on_refresh=True,

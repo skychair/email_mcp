@@ -152,14 +152,14 @@ class EmailTools:
 
     def list_drives(self, account) -> dict[str, Any]:
         def run(a: Account):
-            return self.manager.provider(a).list_drives(self.manager.api(a))
+            return self.manager.provider(a).list_drives(self.manager.file_api(a))
 
         drives, errors = self._fan_out(account, run, files_only=True)
         return {"drives": drives, "errors": errors}
 
     def list_sharepoint_sites(self, account, query) -> dict[str, Any]:
         def run(a: Account):
-            return self.manager.provider(a).list_sites(self.manager.api(a), query)
+            return self.manager.provider(a).list_sites(self.manager.file_api(a), query)
 
         sites, errors = self._fan_out(account, run, files_only=True)
         return {"sites": sites, "errors": errors}
@@ -171,7 +171,7 @@ class EmailTools:
             return {"files": [], "errors": [{"error": "Specify an account when drive_id, folder_id or path is given."}]}
 
         def run(a: Account):
-            return self.manager.provider(a).list_files(self.manager.api(a), drive_id, folder_id, path, limit)
+            return self.manager.provider(a).list_files(self.manager.file_api(a), drive_id, folder_id, path, limit)
 
         files, errors = self._fan_out(account, run, files_only=True)
         files.sort(key=lambda f: (f.get("type") != "folder", (f.get("name") or "").lower()))
@@ -183,14 +183,14 @@ class EmailTools:
             return {"files": [], "errors": [{"error": "Specify an account when drive_id is given."}]}
 
         def run(a: Account):
-            return self.manager.provider(a).search_files(self.manager.api(a), query, drive_id, limit)
+            return self.manager.provider(a).search_files(self.manager.file_api(a), query, drive_id, limit)
 
         files, errors = self._fan_out(account, run, files_only=True)
         return {"files": files, "errors": errors}
 
     def read_file(self, account, item_id, drive_id, path, max_chars) -> dict[str, Any]:
         a = self._file_account(account)
-        res = self.manager.provider(a).read_file(self.manager.api(a), item_id, drive_id, path, max_chars)
+        res = self.manager.provider(a).read_file(self.manager.file_api(a), item_id, drive_id, path, max_chars)
         log.info("MCP: read file %s from %s", res.get("name") or item_id or path, a.label)
         return _tag(a, res)
 

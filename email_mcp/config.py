@@ -80,6 +80,11 @@ class Settings:
     ms_client_secret: str = ""
     ms_tenant: str = "common"
     ms_shared_client: bool = False  # using the built-in public client (no registration)
+    # Extra delegated Graph scopes to request at login. Empty by default so the
+    # sign-in never triggers admin approval; files are read via the browser
+    # session instead. Advanced users whose tenant allows it can set e.g.
+    # MS_EXTRA_SCOPES="Files.Read.All Sites.Read.All" to use Graph for files.
+    ms_extra_scopes: tuple[str, ...] = ()
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8750
     mcp_auth_token: str = ""
@@ -122,6 +127,7 @@ class Settings:
             ms_shared_client=ms_shared_client,
             # A public client has no secret; ignore any stray MS_CLIENT_SECRET.
             ms_client_secret="" if ms_shared_client else env.get("MS_CLIENT_SECRET", "").strip(),
+            ms_extra_scopes=tuple(env.get("MS_EXTRA_SCOPES", "").replace(",", " ").split()),
             ms_tenant=env.get("MS_TENANT", "").strip() or "common",
             mcp_host=env.get("MCP_HOST", "").strip() or "127.0.0.1",
             mcp_port=_int(env, "MCP_PORT", 8750),

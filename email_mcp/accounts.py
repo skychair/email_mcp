@@ -87,13 +87,23 @@ class Account:
 class AccountApi:
     """Authenticated HTTP helper bound to one account (refreshes on 401)."""
 
-    def __init__(self, manager: "AccountManager", account: Account):
+    def __init__(self, manager: "AccountManager", account: Account, token: str | None = None):
         self.manager = manager
         self.account = account
+        # When set, use this bearer token directly (e.g. one captured from the
+        # browser session) instead of the account's stored OAuth token.
+        self._token = token
+
+    def _bearer(self, force_refresh: bool = False) -> str:
+        if self._token is not None:
+            if force_refresh:
+                raise ApiError(401, f"{self.account.label}: browser-session token rejected; re-authenticate the account")
+            return self._token
+        return self.manager.access_token(self.account, force_refresh=force_refresh)
 
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
         for attempt in range(2):
-            token = self.manager.access_token(self.account, force_refresh=attempt > 0)
+            token = self._bearer(force_refresh=attempt > 0)
             headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", **kwargs.get("headers", {})}
             req = {k: v for k, v in kwargs.items() if k != "headers"}
             try:
@@ -132,7 +142,7 @@ class AccountApi:
         httpx strips the Authorization header on the cross-host redirect to the
         storage backend, which is exactly what the pre-signed download URL wants.
         """
-        token = self.manager.access_token(self.account)
+        token = self._bearer()
         try:
             resp = self.manager.http.get(
                 url, headers={"Authorization": f"Bearer {token}"}, follow_redirects=True
@@ -157,6 +167,7 @@ class AccountManager:
         self._accounts: dict[str, Account] = {}
         self._reauth_listeners: list[Callable[[Account], None]] = []
         self._change_listeners: list[Callable[[], None]] = []
+        self._broker: Any = None
         self.load()
 
     # ----------------------------------------------------------- persistence
@@ -241,6 +252,26 @@ class AccountManager:
 
     def api(self, account: Account) -> AccountApi:
         return AccountApi(self, account)
+
+    @property
+    def broker(self):
+        """Lazily-created browser token broker (for no-admin file access)."""
+        if self._broker is None:
+            from email_mcp.browser import GraphTokenBroker
+
+            self._broker = GraphTokenBroker(self.settings)
+        return self._broker
+
+    def file_api(self, account: Account) -> AccountApi:
+        """An API client for file access.
+
+        Uses the account's normal OAuth token when the user opted into Graph file
+        scopes (MS_EXTRA_SCOPES); otherwise captures a Graph token from the
+        browser session so no admin consent / extra scopes are needed.
+        """
+        if self.settings.ms_extra_scopes:
+            return AccountApi(self, account)
+        return AccountApi(self, account, token=self.broker.get_token(account))
 
     # --------------------------------------------------------------- tokens
     def _refresh_lock(self, account_id: str) -> threading.Lock:

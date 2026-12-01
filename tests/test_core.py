@@ -202,6 +202,47 @@ def test_placeholder_google_not_configured_microsoft_uses_public_client():
     assert cfg.client_id == MS_PUBLIC_CLIENT_ID and cfg.client_secret == ""
 
 
+def test_base_scopes_exclude_admin_gated_file_scopes():
+    from email_mcp.providers.microsoft import SCOPES
+
+    assert "Files.Read.All" not in SCOPES and "Sites.Read.All" not in SCOPES
+    assert "Mail.ReadWrite" in SCOPES and "Calendars.ReadWrite" in SCOPES
+
+
+def test_ms_extra_scopes_added_to_login_and_pick_file_api(tmp_path):
+    from email_mcp.accounts import Account, AccountManager
+    from email_mcp.providers import get_provider
+
+    # No extra scopes: login stays minimal, file access uses the browser broker.
+    s = Settings.from_env({"MS_CLIENT_ID": "cid"})
+    assert s.ms_extra_scopes == ()
+    cfg = get_provider("m365").oauth_config(s)
+    assert "Files.Read.All" not in cfg.scopes
+
+    # Opted in: scopes are requested at login and file_api uses the OAuth token.
+    s2 = Settings.from_env({"MS_CLIENT_ID": "cid", "MS_EXTRA_SCOPES": "Files.Read.All, Sites.Read.All",
+                            "EMAIL_MCP_DATA_DIR": str(tmp_path)})
+    assert s2.ms_extra_scopes == ("Files.Read.All", "Sites.Read.All")
+    assert "Sites.Read.All" in get_provider("m365").oauth_config(s2).scopes
+    mgr = AccountManager(s2, http=httpx.Client())
+    acct = Account("a1", "m365", "work", "w@x.com")
+    mgr._accounts["a1"] = acct
+    assert mgr.file_api(acct)._token is None  # OAuth token, not the browser broker
+
+
+def test_jwt_helpers():
+    import base64 as b64
+    import json as _json
+
+    from email_mcp.browser import jwt_expiry, jwt_scopes
+
+    payload = b64.urlsafe_b64encode(_json.dumps({"exp": 1893456000, "scp": "Files.Read.All Sites.Read.All"}).encode())
+    token = "h." + payload.decode().rstrip("=") + ".sig"
+    assert jwt_expiry(token) == 1893456000.0
+    assert jwt_scopes(token) == ["Files.Read.All", "Sites.Read.All"]
+    assert jwt_expiry("not-a-jwt") is None and jwt_scopes("not-a-jwt") == []
+
+
 def test_explicit_ms_client_id_overrides_public_client():
     s = Settings.from_env({"MS_CLIENT_ID": "3f1c2a9e-1111-2222-3333-444455556666"})
     assert not s.ms_shared_client and s.ms_client_id == "3f1c2a9e-1111-2222-3333-444455556666"
