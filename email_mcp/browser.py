@@ -261,8 +261,10 @@ class GraphTokenBroker:
         if self.settings.browser_channel:
             launch_kwargs["channel"] = self.settings.browser_channel
 
+        final_urls: list[str] = []
         with sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
+            self._load_cookies(context, profile_dir)
             context.on("response", on_response)
             try:
                 page = context.pages[0] if context.pages else context.new_page()
@@ -279,15 +281,28 @@ class GraphTokenBroker:
                 settle = time.monotonic() + 2.0
                 while time.monotonic() < settle:
                     self._pause(page, context)
+                for pg in list(context.pages):
+                    try:
+                        final_urls.append(pg.url)
+                    except PlaywrightError:
+                        pass
+                self._save_cookies(context, profile_dir)
             finally:
                 try:
                     context.close()
                 except Exception:  # noqa: BLE001
                     pass
         if not found:
-            # Log the JSON endpoints Outlook actually used, to tune the parser.
+            on_login = any(any(h in (urlparse(u).hostname or "") for h in LOGIN_HOSTS) for u in final_urls)
             sample = ", ".join(sorted(set(seen_json))[:15])
-            log.warning("%s: Outlook scrape found no messages. JSON endpoints seen: %s", label, sample or "none")
+            log.warning("%s: Outlook scrape found no messages. Ended at: %s. JSON endpoints seen: %s",
+                        label, ", ".join(final_urls)[:200] or "?", sample or "none")
+            if on_login:
+                raise BrowserAuthError(
+                    f"{label}: the saved session is signed out (landed on the Microsoft login page). "
+                    "Re-authenticate the account, and choose 'Yes' / 'Stay signed in' when Microsoft asks, "
+                    "so the session persists for background mail checks."
+                )
             raise BrowserAuthError(
                 f"{label}: could not read the inbox from Outlook on the web. The session may have expired "
                 "(re-authenticate the account), or Outlook's page changed. See the log for the endpoints seen."
@@ -392,6 +407,7 @@ class GraphTokenBroker:
 
         with sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
+            self._load_cookies(context, profile_dir)
             context.on("request", on_request)
             try:
                 page = context.pages[0] if context.pages else context.new_page()
@@ -430,6 +446,8 @@ class GraphTokenBroker:
                         if interactive and not context.pages:
                             break
                         self._pause(page, context)
+                if collected or interactive:
+                    self._save_cookies(context, profile_dir)
             finally:
                 try:
                     context.close()
@@ -463,6 +481,47 @@ class GraphTokenBroker:
             (context.pages[0] if context.pages else page).wait_for_timeout(300)
         except PlaywrightError:
             time.sleep(0.3)
+
+    # Persist cookies (incl. in-memory session cookies that Chromium doesn't write
+    # to the profile) so a headless reopen stays signed in even without "Stay
+    # signed in?" having been accepted.
+    _COOKIE_FILE = "email_mcp_session_cookies.json"
+
+    def _save_cookies(self, context, profile_dir: Path) -> None:
+        try:
+            cookies = context.cookies()
+            if cookies:
+                (profile_dir / self._COOKIE_FILE).write_text(json.dumps(cookies))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _load_cookies(self, context, profile_dir: Path) -> None:
+        path = profile_dir / self._COOKIE_FILE
+        if not path.exists():
+            return
+        try:
+            cookies = json.loads(path.read_text())
+        except Exception:  # noqa: BLE001
+            return
+        clean = []
+        for c in cookies:
+            if not (c.get("name") and "domain" in c and "path" in c):
+                continue
+            c.pop("partitionKey", None)
+            ss = c.get("sameSite")
+            if ss not in ("Strict", "Lax", "None"):
+                c.pop("sameSite", None)
+            clean.append(c)
+        try:
+            context.add_cookies(clean)
+        except Exception:  # noqa: BLE001
+            # Fall back to adding cookies one at a time so one bad entry doesn't
+            # drop the whole session.
+            for c in clean:
+                try:
+                    context.add_cookies([c])
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def _yn(cap: str, caps: set[str]) -> str:
