@@ -10,7 +10,9 @@ and no extra consent is involved — it is exactly the access the user already h
 
 Different web apps mint tokens with different scopes (office.com's home page has
 Files/Sites but not Mail; Outlook on the web has Mail/Calendars), so tokens are
-kept in a small per-account pool and selected by the scope a call needs.
+kept in a small per-account pool and selected by the scope a call needs. Only
+tokens for the Microsoft Graph audience can drive the Graph API; tokens for other
+Microsoft hosts (e.g. the Outlook substrate) are captured only for diagnostics.
 """
 
 from __future__ import annotations
@@ -22,13 +24,17 @@ import threading
 import time
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import urlparse
 
 from email_mcp.config import Settings
 
 log = logging.getLogger(__name__)
 
-# Which Microsoft web app to load to obtain a token for each capability, and the
-# Graph scopes that satisfy it.
+# Microsoft hosts whose requests carry a bearer token we want to inspect.
+TOKEN_HOSTS = ("graph.microsoft.com", "outlook.office.com", "outlook.office365.com", "substrate.office.com")
+# A token's audience is Microsoft Graph when its `aud` claim is one of these.
+GRAPH_AUDS = {"https://graph.microsoft.com", "https://graph.microsoft.com/", "00000003-0000-0000-c000-000000000000"}
+
 CAPABILITY_SCOPES: dict[str, set[str]] = {
     "mail": {"Mail.Read", "Mail.ReadWrite"},
     "mail_send": {"Mail.Send", "Mail.ReadWrite"},
@@ -38,20 +44,24 @@ CAPABILITY_SCOPES: dict[str, set[str]] = {
     "any": set(),
 }
 CAPABILITY_URLS: dict[str, tuple[str, ...]] = {
-    "mail": ("https://outlook.office.com/mail/",),
-    "mail_send": ("https://outlook.office.com/mail/",),
-    "calendar": ("https://outlook.office.com/calendar/view/week",),
-    "calendar_write": ("https://outlook.office.com/calendar/view/week",),
+    "mail": ("https://outlook.office.com/mail/", "https://www.office.com/?auth=2"),
+    "mail_send": ("https://outlook.office.com/mail/", "https://www.office.com/?auth=2"),
+    "calendar": ("https://outlook.office.com/calendar/", "https://www.office.com/?auth=2"),
+    "calendar_write": ("https://outlook.office.com/calendar/", "https://www.office.com/?auth=2"),
     "files": ("https://www.office.com/?auth=2", "https://www.office.com/launch/onedrive"),
     "any": ("https://www.office.com/?auth=2", "https://outlook.office.com/mail/"),
 }
-# URLs loaded during the interactive sign-in, to pre-fill the pool with tokens
-# for every capability in one go.
+# Loaded during interactive sign-in to pre-fill the pool for every capability.
+# office.com first: it reliably mints a Graph token, so sign-in is detected fast.
 LOGIN_URLS = (
-    "https://outlook.office.com/mail/",
     "https://www.office.com/?auth=2",
-    "https://outlook.office.com/calendar/view/week",
+    "https://outlook.office.com/mail/",
+    "https://outlook.office.com/calendar/",
+    "https://www.office.com/launch/onedrive",
 )
+# Hosts that mean "signed in and inside an app" (vs the login/consent pages).
+SIGNED_IN_HOSTS = ("office.com", "outlook.office.com", "outlook.office365.com", "microsoft365.com", "sharepoint.com")
+LOGIN_HOSTS = ("login.microsoftonline.com", "login.live.com", "login.windows.net")
 
 
 class BrowserAuthError(Exception):
@@ -63,36 +73,57 @@ def _b64json(segment: str) -> dict:
     return json.loads(base64.urlsafe_b64decode(segment))
 
 
-def jwt_expiry(token: str) -> float | None:
+def _claims(token: str) -> dict:
     try:
-        return float(_b64json(token.split(".")[1])["exp"])
+        return _b64json(token.split(".")[1])
     except Exception:  # noqa: BLE001
-        return None
+        return {}
+
+
+def jwt_expiry(token: str) -> float | None:
+    exp = _claims(token).get("exp")
+    return float(exp) if exp is not None else None
 
 
 def jwt_scopes(token: str) -> list[str]:
-    try:
-        return str(_b64json(token.split(".")[1]).get("scp", "")).split()
-    except Exception:  # noqa: BLE001
-        return []
+    return str(_claims(token).get("scp", "")).split()
+
+
+def jwt_audience(token: str) -> str:
+    return str(_claims(token).get("aud", ""))
 
 
 class _Token:
-    __slots__ = ("value", "scopes", "expiry")
+    __slots__ = ("value", "scopes", "expiry", "audience", "is_graph")
 
-    def __init__(self, value: str):
+    def __init__(self, value: str, is_graph: bool | None = None):
         self.value = value
         self.scopes = set(jwt_scopes(value))
         self.expiry = jwt_expiry(value) or (time.time() + 1800)
+        self.audience = jwt_audience(value)
+        # Default to graph when the audience is unknown (e.g. synthetic tokens in
+        # tests); real captures pass is_graph based on the host they came from.
+        self.is_graph = is_graph if is_graph is not None else (
+            not self.audience or self.audience in GRAPH_AUDS or "graph.microsoft.com" in self.audience
+        )
 
     def valid(self) -> bool:
         return self.expiry - 120 > time.time()
 
 
+def _signed_in(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    if not host or any(h in host for h in LOGIN_HOSTS):
+        return False
+    return any(h in host for h in SIGNED_IN_HOSTS)
+
+
 class GraphTokenBroker:
-    def __init__(self, settings: Settings, match_host: str = "graph.microsoft.com", dwell: float = 5.0):
+    def __init__(self, settings: Settings, match_hosts: tuple[str, ...] = TOKEN_HOSTS,
+                 graph_host: str = "graph.microsoft.com", dwell: float = 5.0):
         self.settings = settings
-        self.match_host = match_host
+        self.match_hosts = match_hosts
+        self.graph_host = graph_host
         self.dwell = dwell
         self._pool: dict[str, list[_Token]] = defaultdict(list)
         self._pool_lock = threading.Lock()
@@ -106,7 +137,7 @@ class GraphTokenBroker:
         if hit:
             return hit
         with self._account_lock(account.id):
-            hit = self._pick(account.id, wanted)  # another thread may have filled it
+            hit = self._pick(account.id, wanted)
             if hit:
                 return hit
             profile = self.settings.profiles_dir / account.id
@@ -115,14 +146,14 @@ class GraphTokenBroker:
                     f"{account.label}: no saved browser session yet — add or re-authenticate the account first"
                 )
             tokens = self._capture(profile, CAPABILITY_URLS.get(capability, LOGIN_URLS),
-                                   headless=True, timeout=self.settings.auth_timeout // 3 or 40, label=account.label)
+                                   headless=True, timeout=max(40, self.settings.auth_timeout // 3), label=account.label)
             self._add(account.id, tokens)
         hit = self._pick(account.id, wanted)
         if hit:
             return hit
         raise BrowserAuthError(
-            f"{account.label}: your browser session's token does not include {capability} access. "
-            f"Available: {', '.join(sorted(self.capabilities(account.id))) or 'none'}."
+            f"{account.label}: your browser session's token does not include {capability} access "
+            f"(Graph scopes available: {', '.join(sorted(self._graph_scopes(account.id))) or 'none'})."
         )
 
     def login_interactive(self, profile_dir: Path, timeout: int, label: str = "account") -> None:
@@ -134,13 +165,13 @@ class GraphTokenBroker:
         caps = self.capabilities(profile_dir.name)
         log.info("%s browser session grants: mail=%s calendar=%s files=%s send=%s",
                  label, _yn("mail", caps), _yn("calendar", caps), _yn("files", caps), _yn("mail_send", caps))
+        if "mail" not in caps:
+            others = self._nongraph_summary(profile_dir.name)
+            log.warning("%s: no Graph mail scope from the browser session.%s", label,
+                        f" Non-Graph tokens seen for: {others}." if others else "")
 
     def capabilities(self, account_id: str) -> set[str]:
-        with self._pool_lock:
-            scopes: set[str] = set()
-            for t in self._pool.get(account_id, []):
-                if t.valid():
-                    scopes |= t.scopes
+        scopes = self._graph_scopes(account_id)
         return {cap for cap, need in CAPABILITY_SCOPES.items() if cap != "any" and scopes & need}
 
     def invalidate(self, account_id: str) -> None:
@@ -152,14 +183,27 @@ class GraphTokenBroker:
         with self._locks_lock:
             return self._account_locks.setdefault(account_id, threading.Lock())
 
+    def _graph_scopes(self, account_id: str) -> set[str]:
+        with self._pool_lock:
+            scopes: set[str] = set()
+            for t in self._pool.get(account_id, []):
+                if t.valid() and t.is_graph:
+                    scopes |= t.scopes
+        return scopes
+
+    def _nongraph_summary(self, account_id: str) -> str:
+        with self._pool_lock:
+            auds = {t.audience or "?" for t in self._pool.get(account_id, []) if t.valid() and not t.is_graph}
+        return ", ".join(sorted(auds))
+
     def _pick(self, account_id: str, wanted: set[str]) -> str | None:
         with self._pool_lock:
             tokens = [t for t in self._pool.get(account_id, []) if t.valid()]
             self._pool[account_id] = tokens
-            candidates = [t for t in tokens if not wanted or (t.scopes & wanted)]
+            # Only Graph-audience tokens can drive the Graph API we call.
+            candidates = [t for t in tokens if t.is_graph and (not wanted or (t.scopes & wanted))]
             if not candidates:
                 return None
-            # Prefer the token with the most scopes (richest access).
             return max(candidates, key=lambda t: len(t.scopes)).value
 
     def _add(self, account_id: str, tokens: list[_Token]) -> None:
@@ -183,13 +227,14 @@ class GraphTokenBroker:
         collected: dict[str, _Token] = {}
 
         def on_request(request) -> None:
-            if self.match_host not in request.url:
+            host = (urlparse(request.url).hostname or "").lower()
+            if not any(h in host for h in self.match_hosts):
                 return
             auth = (request.headers or {}).get("authorization", "")
             if auth[:7].lower() == "bearer ":
                 tok = auth[7:]
                 if tok not in collected:
-                    collected[tok] = _Token(tok)
+                    collected[tok] = _Token(tok, is_graph=self.graph_host in host)
 
         launch_kwargs = dict(
             headless=headless,
@@ -200,6 +245,15 @@ class GraphTokenBroker:
             launch_kwargs["no_viewport"] = True
         if self.settings.browser_channel:
             launch_kwargs["channel"] = self.settings.browser_channel
+
+        def signed_in() -> bool:
+            for pg in list(context.pages):
+                try:
+                    if _signed_in(pg.url) or collected:
+                        return True
+                except PlaywrightError:
+                    continue
+            return bool(collected)
 
         with sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
@@ -214,14 +268,14 @@ class GraphTokenBroker:
                         page.goto(url, wait_until="commit", timeout=30000)
                     except PlaywrightError:
                         pass
-                    # On the first page in interactive mode, wait for the user to
-                    # finish signing in (first token appearing means we're in).
+                    # Interactive: on the first page, wait for the user to finish
+                    # signing in (detected by reaching an app page OR a token),
+                    # not just for a Graph token (Outlook talks to a different host).
                     if interactive and i == 0:
-                        while not collected and time.monotonic() < deadline:
+                        while not signed_in() and time.monotonic() < deadline:
                             if not context.pages:
                                 raise BrowserAuthError(f"{label}: sign-in window was closed before completing")
                             self._pause(page, context)
-                    # Dwell so the web app issues its Graph calls.
                     dwell_until = min(deadline, time.monotonic() + self.dwell)
                     while time.monotonic() < dwell_until:
                         if interactive and not context.pages:
@@ -232,7 +286,16 @@ class GraphTokenBroker:
                     context.close()
                 except Exception:  # noqa: BLE001
                     pass
-        if not collected:
+        graph_tokens = [t for t in collected.values() if t.is_graph]
+        if not graph_tokens:
+            if interactive and collected:
+                # Signed in, but no Graph token appeared — still a failure for our
+                # Graph-based API, but say what we did see.
+                raise BrowserAuthError(
+                    f"{label}: signed in, but the session produced no Microsoft Graph token "
+                    f"(only: {', '.join(sorted({t.audience or '?' for t in collected.values()}))}). "
+                    "Mail/calendar/files may not be reachable without admin consent."
+                )
             raise BrowserAuthError(
                 f"{label}: could not get a Microsoft token from the browser session. "
                 "The session may not be signed in — re-authenticate the account in the app."
