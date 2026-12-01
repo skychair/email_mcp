@@ -300,6 +300,40 @@ class AccountManager:
             return AccountApi(self, account, token=self._browser_token(account, "files"))
         return AccountApi(self, account)
 
+    # --------------------------------------------------------------- mail
+    def mail_scraped(self, account: Account) -> bool:
+        """True when mail is read by scraping Outlook (browser account, no Graph mail)."""
+        return account.browser_session
+
+    def mail_summaries(self, account: Account, unread_only: bool, limit: int, query: str | None) -> list[dict]:
+        if self.mail_scraped(account):
+            if query:
+                raise ValueError(f"{account.label}: mail search isn't available on a browser-session account")
+            return self.broker.scrape_inbox(account, unread_only, limit)
+        return self.provider(account).list_messages(self.api(account, "mail"), unread_only, limit, query)
+
+    def mail_unread_count(self, account: Account, recent: list[dict] | None = None) -> int:
+        if self.mail_scraped(account):
+            msgs = recent if recent is not None else self.broker.scrape_inbox(account, unread_only=True, limit=50)
+            return sum(1 for m in msgs if m.get("unread") in (True, None))
+        return self.provider(account).unread_count(self.api(account, "mail"))
+
+    def mail_message(self, account: Account, message_id: str, max_chars: int) -> dict:
+        if self.mail_scraped(account):
+            for m in self.broker.scrape_inbox(account, unread_only=False, limit=100):
+                if m.get("id") == message_id:
+                    return {**m, "body": m.get("snippet", ""), "body_truncated": False,
+                            "note": "preview only; open the message in Outlook for the full body"}
+            raise ValueError(f"message {message_id} not found in the Outlook inbox view")
+        return self.provider(account).get_message(self.api(account, "mail"), message_id, max_chars)
+
+    def require_mail_write(self, account: Account) -> None:
+        if self.mail_scraped(account):
+            raise ValueError(
+                f"{account.label} is a browser-session account (read-only mail); "
+                "sending, replying and marking read aren't available. Use an OAuth account for that."
+            )
+
     # --------------------------------------------------------------- tokens
     def _refresh_lock(self, account_id: str) -> threading.Lock:
         with self._lock:

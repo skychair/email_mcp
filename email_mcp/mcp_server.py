@@ -86,7 +86,7 @@ class EmailTools:
         limit = max(1, min(limit, 100))
 
         def run(a: Account):
-            return self.manager.provider(a).list_messages(self.manager.api(a, "mail"), unread_only, limit, query)
+            return self.manager.mail_summaries(a, unread_only, limit, query)
 
         msgs, errors = self._fan_out(account, run)
         msgs.sort(key=lambda m: m.get("date", ""), reverse=True)
@@ -94,22 +94,25 @@ class EmailTools:
 
     def get_message(self, account, message_id, max_chars) -> dict[str, Any]:
         a = self.manager.get(account)
-        return _tag(a, self.manager.provider(a).get_message(self.manager.api(a, "mail"), message_id, max_chars))
+        return _tag(a, self.manager.mail_message(a, message_id, max_chars))
 
     def send_email(self, account, to, subject, body, cc, bcc) -> dict[str, Any]:
         a = self.manager.get(account)
+        self.manager.require_mail_write(a)
         res = self.manager.provider(a).send_message(self.manager.api(a, "mail_send"), to, subject, body, cc, bcc)
         log.info("MCP: sent email from %s to %s: %s", a.label, ", ".join(to), subject)
         return _tag(a, res)
 
     def reply_to_email(self, account, message_id, body, reply_all) -> dict[str, Any]:
         a = self.manager.get(account)
+        self.manager.require_mail_write(a)
         res = self.manager.provider(a).reply(self.manager.api(a, "mail_send"), message_id, body, reply_all)
         log.info("MCP: replied from %s to message %s", a.label, message_id)
         return _tag(a, res)
 
     def mark_read(self, account, message_id, read) -> dict[str, Any]:
         a = self.manager.get(account)
+        self.manager.require_mail_write(a)
         return _tag(a, self.manager.provider(a).set_read(self.manager.api(a, "mail"), message_id, read))
 
     def check_new_mail(self, account) -> dict[str, Any]:

@@ -69,16 +69,10 @@ class Poller:
         return found
 
     def _check_account(self, account: Account) -> list[dict[str, Any]]:
-        provider = self.manager.provider(account)
         try:
-            api = self.manager.api(account, "mail")
-            account.unread = provider.unread_count(api)
-            recent = provider.list_messages(api, unread_only=True, limit=25)
-        except ReauthRequired as exc:
-            # Browser sessions whose token has no mail scope report this; don't
-            # spam it as an error or keep retrying the mail check every cycle.
-            if account.browser_session and "does not include" in str(exc):
-                account.state, account.state_detail = STATE_OK, "mail not available on this browser session"
+            recent = self.manager.mail_summaries(account, unread_only=True, limit=25, query=None)
+            account.unread = self.manager.mail_unread_count(account, recent=recent)
+        except ReauthRequired:
             return []
         except Exception as exc:  # noqa: BLE001
             account.state, account.state_detail = STATE_ERROR, str(exc)[:200]

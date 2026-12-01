@@ -334,6 +334,70 @@ def test_broker_token_pool_selects_by_capability(tmp_path):
         broker2.get_token(Acct2(), "mail")
 
 
+def test_browser_mail_routes_to_scraper(tmp_path):
+    from email_mcp.accounts import Account, AccountManager
+
+    class FakeBroker:
+        def get_token(self, account, capability="any"):
+            return "t"
+        def invalidate(self, account_id):
+            pass
+        def scrape_inbox(self, account, unread_only=False, limit=25):
+            msgs = [
+                {"id": "C1", "from": "Jen", "subject": "Hi", "date": "2026-12-01T10:00:00Z",
+                 "snippet": "yo", "unread": True, "to": "", "thread_id": None},
+                {"id": "C2", "from": "Bob", "subject": "Old", "date": "2026-11-01T10:00:00Z",
+                 "snippet": "x", "unread": False, "to": "", "thread_id": None},
+            ]
+            return [m for m in msgs if (m["unread"] or not unread_only)][:limit]
+
+    mgr = AccountManager(Settings(data_dir=tmp_path), http=httpx.Client())
+    mgr._broker = FakeBroker()
+    acct = Account("a1", "m365", "Sim", "x@sim.com", auth_mode="browser")
+    mgr._accounts["a1"] = acct
+
+    assert [m["subject"] for m in mgr.mail_summaries(acct, False, 25, None)] == ["Hi", "Old"]
+    assert [m["subject"] for m in mgr.mail_summaries(acct, True, 25, None)] == ["Hi"]
+    assert mgr.mail_unread_count(acct) == 1
+    gm = mgr.mail_message(acct, "C1", 20000)
+    assert gm["body"] == "yo" and "preview only" in gm["note"]
+    with pytest.raises(ValueError):  # search not supported when scraping
+        mgr.mail_summaries(acct, False, 25, "term")
+    with pytest.raises(ValueError):  # read-only
+        mgr.require_mail_write(acct)
+    assert not mgr.mail_scraped(Account("b", "m365", "O", "o@x.com"))  # OAuth account
+
+
+def test_parse_messages_owa_shapes():
+    from email_mcp.browser import parse_messages
+
+    # EWS / FindConversation-style (Outlook on the web).
+    ews = {"Body": {"Conversations": [
+        {"ConversationId": {"Id": "AAQk123"}, "ConversationTopic": "Lunch?",
+         "UniqueSenders": ["Jen David"], "LastDeliveryTime": "2026-12-01T10:00:00Z",
+         "Preview": "Are you free", "ReadFlag": False},
+        {"ConversationId": {"Id": "AAQk999"}, "ConversationTopic": "Invoice",
+         "UniqueSenders": ["Accounts"], "LastDeliveryTime": "2026-11-30T09:00:00Z",
+         "Preview": "See attached", "ReadFlag": True},
+    ]}}
+    msgs = parse_messages(ews)
+    assert {m["subject"] for m in msgs} == {"Lunch?", "Invoice"}
+    lunch = next(m for m in msgs if m["subject"] == "Lunch?")
+    assert lunch["id"] == "AAQk123" and lunch["from"] == "Jen David" and lunch["unread"] is True
+    assert lunch["snippet"] == "Are you free"
+    assert next(m for m in msgs if m["subject"] == "Invoice")["unread"] is False
+
+    # Graph-ish message shape nested arbitrarily.
+    graphish = {"value": [{"id": "m1", "subject": "Hi", "receivedDateTime": "2026-12-01T12:00:00Z",
+                           "from": {"emailAddress": {"name": "Bob", "address": "bob@x.com"}},
+                           "bodyPreview": "yo", "isRead": False}]}
+    g = parse_messages(graphish)
+    assert len(g) == 1 and g[0]["from"] == "Bob <bob@x.com>" and g[0]["unread"] is True
+
+    # Noise (no subject/sender, or no date/id) is ignored.
+    assert parse_messages({"foo": 1, "items": [{"color": "red"}, {"Subject": "x"}]}) == []
+
+
 def test_jwt_helpers():
     import base64 as b64
     import json as _json

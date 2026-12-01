@@ -168,9 +168,17 @@ python -m email_mcp
       SharePoint) and uses whichever has the scope a request needs. The log
       prints what the session grants, e.g.
       `browser session grants: mail=yes calendar=yes files=yes send=no`.
-      Whatever shows `no` won't work for that account (commonly sending mail);
-      the session also needs an occasional re-sign-in (press `r`). Accounts in
+      The session also needs an occasional re-sign-in (press `r`). Accounts in
       this mode show as `m365·b` in the status panel.
+    - **Mail on browser-session accounts:** some tenants hand out mail access
+      only to Microsoft's own internal apps, not the public Graph API (the log
+      shows `mail=no`). For those, mail is read by **scraping Outlook on the
+      web** — the app opens your signed-in Outlook inbox and reads the message
+      list it loads. This is **read-only** (listing and previews; `send_email`,
+      `reply_to_email` and `mark_read` aren't available) and best-effort: it
+      relies on Outlook's internal page data, so it can break if Microsoft
+      changes Outlook. Reading full message bodies falls back to the preview;
+      open the message in Outlook for the whole thing.
 - **Re-authenticate** (`r`): when a refresh fails (password change, revoked
   consent, expired refresh token) the account turns `needs_reauth` and the app
   pops up a prompt offering to open the login browser. You can postpone it and
