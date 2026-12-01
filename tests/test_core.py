@@ -230,6 +230,69 @@ def test_ms_extra_scopes_added_to_login_and_pick_file_api(tmp_path):
     assert mgr.file_api(acct)._token is None  # OAuth token, not the browser broker
 
 
+def test_browser_session_account(tmp_path):
+    import pytest as _pytest
+
+    def handler(req):
+        if req.url.path.endswith("/me"):
+            assert req.headers["authorization"] == "Bearer browsertok"
+            return httpx.Response(200, json={"mail": "nickg@simetric.com"})
+        return httpx.Response(404, json={"error": {"message": "unmocked"}})
+
+    class FakeBroker:
+        def __init__(self):
+            self.logged = []
+        def login_interactive(self, profile_dir, timeout, label="account"):
+            self.logged.append(label)
+            profile_dir.mkdir(parents=True, exist_ok=True)
+        def get_token(self, account):
+            return "browsertok"
+        def invalidate(self, account_id):
+            pass
+
+    s = Settings(data_dir=tmp_path, ms_client_id="x")
+    mgr = AccountManager(s, http=httpx.Client(transport=httpx.MockTransport(handler)))
+    mgr._broker = FakeBroker()
+
+    # Google has no browser-session mode.
+    with _pytest.raises(ValueError):
+        mgr.add_account("google", "g", auth_mode="browser")
+
+    acct = mgr.add_account("m365", "Sim", auth_mode="browser")
+    assert acct.browser_session and acct.email == "nickg@simetric.com" and acct.tokens == {}
+    assert mgr._broker.logged == ["Sim"]
+
+    # auth_mode persists and api/access_token run on the browser token, not OAuth.
+    mgr2 = AccountManager(s, http=httpx.Client(transport=httpx.MockTransport(handler)))
+    mgr2._broker = FakeBroker()
+    a2 = mgr2.get("Sim")
+    assert a2.browser_session
+    assert mgr2.api(a2)._token == "browsertok"
+    assert mgr2.access_token(a2) == "browsertok"
+    assert mgr2.provider(a2).unread_count  # sanity: provider resolves
+
+
+def test_browser_session_expiry_flags_reauth(tmp_path):
+    from email_mcp import oauth as _oauth
+    from email_mcp.browser import BrowserAuthError
+
+    class DeadBroker:
+        def get_token(self, account):
+            raise BrowserAuthError("session expired")
+        def invalidate(self, account_id):
+            pass
+
+    mgr = AccountManager(Settings(data_dir=tmp_path), http=httpx.Client())
+    mgr._broker = DeadBroker()
+    acct = Account("a1", "m365", "Sim", "x@y.com", auth_mode="browser")
+    mgr._accounts["a1"] = acct
+    flagged = []
+    mgr.on_reauth_needed(flagged.append)
+    with pytest.raises(_oauth.ReauthRequired):
+        mgr.api(acct)
+    assert acct.state == STATE_NEEDS_REAUTH and flagged == [acct]
+
+
 def test_jwt_helpers():
     import base64 as b64
     import json as _json

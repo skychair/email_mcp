@@ -76,31 +76,53 @@ class GraphTokenBroker:
         self._lock = threading.Lock()  # one browser launch at a time
 
     def get_token(self, account) -> str:
+        """Return a cached Graph token, refreshing it headlessly from the session."""
         with self._lock:
             cached = self._cache.get(account.id)
             if cached and cached[1] - 120 > time.time():
                 return cached[0]
-            token = self._capture(account)
-            expiry = jwt_expiry(token) or (time.time() + 1800)
-            self._cache[account.id] = (token, expiry)
-            scopes = jwt_scopes(token)
-            log.info("Captured a Graph token for %s from the browser session (scopes: %s)",
-                     account.label, " ".join(scopes) or "unknown")
+            profile = self.settings.profiles_dir / account.id
+            if not profile.exists():
+                raise BrowserAuthError(
+                    f"{account.label}: no saved browser session yet — add or re-authenticate the account first"
+                )
+            token = self._capture_token(profile, headless=True, timeout=self.per_url_timeout, label=account.label)
+            self._store(account.id, token, account.label)
             return token
+
+    def login_interactive(self, profile_dir: Path, timeout: int, label: str = "account") -> str:
+        """Open a visible browser for the user to sign in, and capture a token.
+
+        Used when adding/re-authenticating a browser-session account: the user
+        signs in to Microsoft's own web app (no third-party app consent, so no
+        admin approval), and we capture the Graph token the web app then uses.
+        """
+        token = self._capture_token(profile_dir, headless=False, timeout=timeout, label=label, interactive=True)
+        # Cache under the profile's own id so the first data call doesn't relaunch.
+        self._store(profile_dir.name, token, label)
+        return token
+
+    def _store(self, account_id: str, token: str, label: str) -> None:
+        expiry = jwt_expiry(token) or (time.time() + 1800)
+        self._cache[account_id] = (token, expiry)
+        log.info("Captured a Graph token for %s from the browser session (scopes: %s)",
+                 label, " ".join(jwt_scopes(token)) or "unknown")
+
+    def token_scopes(self, account_id: str) -> list[str]:
+        cached = self._cache.get(account_id)
+        return jwt_scopes(cached[0]) if cached else []
 
     def invalidate(self, account_id: str) -> None:
         with self._lock:
             self._cache.pop(account_id, None)
 
-    def _capture(self, account) -> str:
-        profile = self.settings.profiles_dir / account.id
-        if not profile.exists():
-            raise BrowserAuthError(
-                f"{account.label}: no saved browser session yet — add or re-authenticate the account first"
-            )
+    def _capture_token(
+        self, profile_dir: Path, headless: bool, timeout: float, label: str = "account", interactive: bool = False
+    ) -> str:
         from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
 
+        profile_dir.mkdir(parents=True, exist_ok=True)
         captured: dict[str, str] = {}
 
         def on_request(request) -> None:
@@ -111,17 +133,20 @@ class GraphTokenBroker:
                 captured["token"] = auth[7:]
 
         launch_kwargs = dict(
-            headless=True,
+            headless=headless,
             args=["--disable-blink-features=AutomationControlled"],
             ignore_default_args=["--enable-automation"],
         )
+        if not headless:
+            launch_kwargs["no_viewport"] = True
         if self.settings.browser_channel:
             launch_kwargs["channel"] = self.settings.browser_channel
         with sync_playwright() as pw:
-            context = pw.chromium.launch_persistent_context(str(profile), **launch_kwargs)
+            context = pw.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
             context.on("request", on_request)
             try:
                 page = context.pages[0] if context.pages else context.new_page()
+                deadline = time.monotonic() + timeout
                 for url in self.start_urls:
                     if "token" in captured:
                         break
@@ -129,10 +154,14 @@ class GraphTokenBroker:
                         page.goto(url, wait_until="commit", timeout=30000)
                     except PlaywrightError:
                         pass
-                    deadline = time.monotonic() + self.per_url_timeout
-                    while "token" not in captured and time.monotonic() < deadline:
+                    # In interactive mode, let the user finish signing in on this
+                    # page (no quick fall-through to the next URL).
+                    url_deadline = deadline if interactive else min(deadline, time.monotonic() + self.per_url_timeout)
+                    while "token" not in captured and time.monotonic() < url_deadline:
+                        if interactive and not context.pages:
+                            raise BrowserAuthError(f"{label}: sign-in window was closed before completing")
                         try:
-                            page.wait_for_timeout(300)
+                            (context.pages[0] if context.pages else page).wait_for_timeout(300)
                         except PlaywrightError:
                             break
             finally:
@@ -142,7 +171,7 @@ class GraphTokenBroker:
                     pass
         if "token" not in captured:
             raise BrowserAuthError(
-                f"{account.label}: could not get a Microsoft token from the browser session. "
-                "The saved session may have expired — re-authenticate the account in the app."
+                f"{label}: could not get a Microsoft token from the browser session. "
+                "The session may not be signed in — re-authenticate the account in the app."
             )
         return captured["token"]

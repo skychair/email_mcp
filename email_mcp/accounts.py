@@ -35,11 +35,18 @@ class Account:
     email: str = ""
     tokens: dict[str, Any] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
+    # "oauth" = normal OAuth tokens; "browser" = runs off the signed-in browser
+    # session only (no OAuth consent, for tenants that block app consent).
+    auth_mode: str = "oauth"
     # Runtime-only state (needs_reauth is persisted so it survives restarts).
     state: str = STATE_OK
     state_detail: str = ""
     unread: int | None = None
     last_check: float | None = None
+
+    @property
+    def browser_session(self) -> bool:
+        return self.auth_mode == "browser"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +55,7 @@ class Account:
             "label": self.label,
             "email": self.email,
             "tokens": self.tokens,
+            "auth_mode": self.auth_mode,
             "created_at": self.created_at,
             "needs_reauth": self.state == STATE_NEEDS_REAUTH,
         }
@@ -60,6 +68,7 @@ class Account:
             label=d.get("label") or d["id"],
             email=d.get("email", ""),
             tokens=d.get("tokens", {}),
+            auth_mode=d.get("auth_mode", "oauth"),
             created_at=d.get("created_at", time.time()),
         )
         if d.get("needs_reauth"):
@@ -73,6 +82,7 @@ class Account:
             "label": self.label,
             "provider": self.provider,
             "email": self.email,
+            "auth_mode": self.auth_mode,
             "state": self.state,
             "state_detail": self.state_detail,
             "unread": self.unread,
@@ -250,12 +260,26 @@ class AccountManager:
     def provider(self, account: Account) -> Provider:
         return get_provider(account.provider)
 
+    def _browser_token(self, account: Account) -> str:
+        from email_mcp.browser import BrowserAuthError
+
+        try:
+            return self.broker.get_token(account)
+        except BrowserAuthError as exc:
+            if account.id in self._accounts:
+                self._flag_reauth(account, str(exc))
+            raise oauth.ReauthRequired(str(exc)) from exc
+
     def api(self, account: Account) -> AccountApi:
+        # Browser-session accounts have no OAuth tokens; everything (mail,
+        # calendar, files) runs on a Graph token captured from the browser.
+        if account.browser_session:
+            return AccountApi(self, account, token=self._browser_token(account))
         return AccountApi(self, account)
 
     @property
     def broker(self):
-        """Lazily-created browser token broker (for no-admin file access)."""
+        """Lazily-created browser token broker (for no-admin access)."""
         if self._broker is None:
             from email_mcp.browser import GraphTokenBroker
 
@@ -265,13 +289,14 @@ class AccountManager:
     def file_api(self, account: Account) -> AccountApi:
         """An API client for file access.
 
-        Uses the account's normal OAuth token when the user opted into Graph file
-        scopes (MS_EXTRA_SCOPES); otherwise captures a Graph token from the
+        Browser-session accounts already use a browser token for everything.
+        For OAuth accounts, use the OAuth token when the user opted into Graph
+        file scopes (MS_EXTRA_SCOPES); otherwise capture a Graph token from the
         browser session so no admin consent / extra scopes are needed.
         """
-        if self.settings.ms_extra_scopes:
-            return AccountApi(self, account)
-        return AccountApi(self, account, token=self.broker.get_token(account))
+        if account.browser_session or not self.settings.ms_extra_scopes:
+            return AccountApi(self, account, token=self._browser_token(account))
+        return AccountApi(self, account)
 
     # --------------------------------------------------------------- tokens
     def _refresh_lock(self, account_id: str) -> threading.Lock:
@@ -279,6 +304,10 @@ class AccountManager:
             return self._refresh_locks.setdefault(account_id, threading.Lock())
 
     def access_token(self, account: Account, force_refresh: bool = False) -> str:
+        if account.browser_session:
+            # Browser-session accounts have no OAuth token; callers should use
+            # manager.api(), which supplies a browser-captured token.
+            return self._browser_token(account)
         if account.state == STATE_NEEDS_REAUTH:
             raise oauth.ReauthRequired(
                 f"Account {account.label} ({account.email}) needs re-authentication. "
@@ -322,15 +351,31 @@ class AccountManager:
         finally:
             self._auth_lock.release()
 
-    def add_account(self, provider_key: str, label: str) -> Account:
+    def _browser_login(self, acct_id: str, label: str) -> None:
+        """Interactive sign-in for a browser-session account (captures a token)."""
+        if not self._auth_lock.acquire(blocking=False):
+            raise oauth.OAuthError("Another login is already in progress; finish or close that browser first")
+        try:
+            self.broker.login_interactive(self.settings.profiles_dir / acct_id, self.settings.auth_timeout, label)
+        finally:
+            self._auth_lock.release()
+
+    def add_account(self, provider_key: str, label: str, auth_mode: str = "oauth") -> Account:
         provider = get_provider(provider_key)
+        if auth_mode == "browser" and not provider.supports_files:
+            raise ValueError(f"{provider.display_name} does not support browser-session sign-in")
         acct_id = uuid.uuid4().hex[:8]
         label = self._unique_label(label.strip() or f"{provider_key}-{acct_id}")
         try:
-            tokens = self._login(provider, acct_id, None)
-            account = Account(id=acct_id, provider=provider_key, label=label, tokens=tokens)
+            if auth_mode == "browser":
+                self._browser_login(acct_id, label)
+                tokens: dict[str, Any] = {}
+            else:
+                tokens = self._login(provider, acct_id, None)
+            account = Account(id=acct_id, provider=provider_key, label=label, tokens=tokens, auth_mode=auth_mode)
             account.email = provider.identity(self.api(account))
         except BaseException:
+            self.broker.invalidate(acct_id)
             shutil.rmtree(self.settings.profiles_dir / acct_id, ignore_errors=True)
             raise
         with self._lock:
@@ -341,15 +386,16 @@ class AccountManager:
             )
             if dup:
                 shutil.rmtree(self.settings.profiles_dir / acct_id, ignore_errors=True)
-                dup.tokens = tokens
+                self.broker.invalidate(acct_id)
+                dup.tokens, dup.auth_mode = tokens, auth_mode
                 dup.state, dup.state_detail = STATE_OK, ""
                 self.save()
-                log.warning("%s is already configured as '%s'; refreshed its tokens instead", account.email, dup.label)
+                log.warning("%s is already configured as '%s'; refreshed it instead", account.email, dup.label)
                 self._changed()
                 return dup
             self._accounts[acct_id] = account
         self.save()
-        log.info("Added account %s", account.display)
+        log.info("Added account %s (%s sign-in)", account.display, auth_mode)
         self._changed()
         return account
 
@@ -360,9 +406,15 @@ class AccountManager:
         account.state, account.state_detail = STATE_AUTHENTICATING, "waiting for browser login"
         self._changed()
         try:
-            tokens = self._login(provider, account.id, account.email or None)
-            probe = Account(id=account.id, provider=account.provider, label=account.label, tokens=tokens)
-            email = provider.identity(self.api(probe))
+            if account.browser_session:
+                self.broker.invalidate(account.id)
+                self._browser_login(account.id, account.label)
+                tokens: dict[str, Any] = {}
+                email = provider.identity(self.api(account))
+            else:
+                tokens = self._login(provider, account.id, account.email or None)
+                probe = Account(id=account.id, provider=account.provider, label=account.label, tokens=tokens)
+                email = provider.identity(self.api(probe))
         except BaseException as exc:
             account.state = previous if previous != STATE_AUTHENTICATING else STATE_NEEDS_REAUTH
             account.state_detail = f"re-auth failed: {exc}"
@@ -383,6 +435,7 @@ class AccountManager:
         with self._lock:
             self._accounts.pop(account.id, None)
         self.save()
+        self.broker.invalidate(account.id)
         shutil.rmtree(self.settings.profiles_dir / account.id, ignore_errors=True)
         log.info("Removed account %s", account.display)
         self._changed()

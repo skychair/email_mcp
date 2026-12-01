@@ -241,7 +241,8 @@ class App:
                 STATE_ERROR: curses.color_pair(C_ERR),
             }.get(state, 0)
             unread = "-" if a.unread is None else str(a.unread)
-            line = f"{a.label[:18]:<18} {a.provider:<7} {(a.email or '?')[:34]:<34} "
+            ptype = f"{a.provider}·b" if a.browser_session else a.provider
+            line = f"{a.label[:18]:<18} {ptype:<7} {(a.email or '?')[:34]:<34} "
             self.put(y + 3 + i, x + 2, line, 0, w - 4)
             self.put(y + 3 + i, x + 2 + len(line), f"{state:<15}", attr)
             tail = f" {unread:>6}  {_ago(a.last_check)}"
@@ -410,7 +411,19 @@ class App:
         if idx is None:
             return
         provider = providers[idx]
-        if not provider.is_configured(self.settings):
+        auth_mode = "oauth"
+        if provider.supports_files:  # Microsoft 365: offer a sign-in method
+            m = self.select(
+                "Sign-in method",
+                [
+                    "OAuth (normal; may need user/admin consent)",
+                    "Browser session (no app consent / admin approval)",
+                ],
+            )
+            if m is None:
+                return
+            auth_mode = "browser" if m == 1 else "oauth"
+        if auth_mode == "oauth" and not provider.is_configured(self.settings):
             log.error("%s is not configured. %s", provider.display_name, provider.config_hint())
             return
         count = sum(1 for a in self.manager.list() if a.provider == provider.key)
@@ -419,10 +432,11 @@ class App:
             return
 
         def work() -> None:
-            acct = self.manager.add_account(provider.key, label)
+            acct = self.manager.add_account(provider.key, label, auth_mode)
             self.poller.check(acct.id)
 
-        log.info("Starting %s login for '%s' - complete it in the browser window", provider.display_name, label)
+        hint = "sign in to Outlook/Office" if auth_mode == "browser" else "complete the login"
+        log.info("Starting %s login for '%s' - %s in the browser window", provider.display_name, label, hint)
         self.background(f"add:{label}", work)
 
     def _start_reauth(self, *accts: Account) -> None:

@@ -156,6 +156,18 @@ python -m email_mcp
   (e.g. `work`, `client-co`), then sign in in the browser window that opens. The
   window closes by itself once the tokens are captured. Repeat for as many
   accounts as you like, of either type.
+  - For Microsoft 365 you also choose a **sign-in method**:
+    - **OAuth** (default): normal token-based sign-in. Best when your tenant lets
+      users consent to apps.
+    - **Browser session**: for tenants that block app consent entirely (the
+      sign-in shows "Approval required" / "Need admin approval" even for
+      Microsoft's own tools). You just sign in to Outlook/Office on the web as a
+      normal user — no app consent, no admin approval — and the app rides that
+      signed-in session, refreshing it headlessly as needed. Note: this depends
+      on the access your browser session is granted, so **reading** mail,
+      calendar and files works but **sending** mail may be blocked; the session
+      also needs an occasional re-sign-in (press `r`). Accounts in this mode show
+      as `m365·b` in the status panel.
 - **Re-authenticate** (`r`): when a refresh fails (password change, revoked
   consent, expired refresh token) the account turns `needs_reauth` and the app
   pops up a prompt offering to open the login browser. You can postpone it and
