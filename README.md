@@ -177,8 +177,9 @@ python -m email_mcp
       list it loads. This is **read-only** (listing and previews; `send_email`,
       `reply_to_email` and `mark_read` aren't available) and best-effort: it
       relies on Outlook's internal page data, so it can break if Microsoft
-      changes Outlook. Reading full message bodies falls back to the preview;
-      open the message in Outlook for the whole thing.
+      changes Outlook. `get_message` opens the message in the background Outlook
+      session to read its full body; if that can't be captured it falls back to
+      the preview with a note.
 - **Re-authenticate** (`r`): when a refresh fails (password change, revoked
   consent, expired refresh token) the account turns `needs_reauth` and the app
   pops up a prompt offering to open the login browser. You can postpone it and

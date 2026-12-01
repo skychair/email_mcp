@@ -18,8 +18,10 @@ Microsoft hosts (e.g. the Outlook substrate) are captured only for diagnostics.
 from __future__ import annotations
 
 import base64
+import html
 import json
 import logging
+import re
 import threading
 import time
 from collections import defaultdict
@@ -214,6 +216,119 @@ class GraphTokenBroker:
         if unread_only:
             messages = [m for m in messages if m.get("unread") in (True, None)]
         return messages[:limit]
+
+    def scrape_message(self, account, summary: dict, max_chars: int = 20000) -> dict | None:
+        """Open one message in Outlook on the web and return its full body text."""
+        with self._account_lock(account.id):
+            profile = self.settings.profiles_dir / account.id
+            if not profile.exists():
+                raise BrowserAuthError(
+                    f"{account.label}: no saved browser session yet — add or re-authenticate the account first"
+                )
+            msg = self._scrape_message(profile, summary, account.label)
+        if not msg or not msg.get("body"):
+            return None
+        body = msg["body"]
+        return {"body": body[:max_chars], "body_truncated": len(body) > max_chars}
+
+    @staticmethod
+    def _match_body(bodies: dict, target_id: str, subject: str) -> dict | None:
+        if target_id and target_id in bodies:
+            return bodies[target_id]
+        frag = subject[:20].lower()
+        for m in bodies.values():
+            if frag and frag in (m.get("subject") or "").lower():
+                return m
+        return next(iter(bodies.values()), None)
+
+    def _click_message(self, page, subject: str) -> bool:
+        from playwright.sync_api import Error as PlaywrightError
+
+        frag = subject[:25].strip()
+        if not frag:
+            return False
+        patt = re.compile(re.escape(frag), re.I)
+        strategies = (
+            lambda: page.get_by_role("option", name=patt),
+            lambda: page.locator('[role="option"]').filter(has_text=frag),
+            lambda: page.locator('[role="listitem"]').filter(has_text=frag),
+            lambda: page.get_by_text(frag, exact=False),
+        )
+        for make in strategies:
+            try:
+                make().first.click(timeout=2500)
+                return True
+            except Exception:  # noqa: BLE001 - try the next locator
+                continue
+        return False
+
+    def _scrape_message(self, profile_dir: Path, summary: dict, label: str) -> dict | None:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+
+        subject = (summary.get("subject") or "").strip()
+        target_id = summary.get("id") or ""
+        bodies: dict[str, dict] = {}
+
+        def on_response(response) -> None:
+            host = (urlparse(response.url).hostname or "").lower()
+            if not any(h in host for h in self.scrape_hosts):
+                return
+            try:
+                if "json" not in response.headers.get("content-type", ""):
+                    return
+                payload = response.json()
+            except Exception:  # noqa: BLE001
+                return
+            for m in parse_messages(payload):
+                if m.get("body"):
+                    bodies[m.get("id") or f"{m.get('from')}|{m.get('subject')}"] = m
+
+        launch_kwargs = dict(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+            ignore_default_args=["--enable-automation"],
+        )
+        if self.settings.browser_channel:
+            launch_kwargs["channel"] = self.settings.browser_channel
+
+        clicked = False
+        with sync_playwright() as pw:
+            context = pw.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
+            self._load_cookies(context, profile_dir)
+            context.on("response", on_response)
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                try:
+                    page.goto(self.inbox_url, wait_until="commit", timeout=30000)
+                except PlaywrightError:
+                    pass
+                # Wait for the list to render, then click the target message.
+                list_deadline = time.monotonic() + max(20, self.settings.auth_timeout // 8)
+                while time.monotonic() < list_deadline:
+                    if not context.pages:
+                        raise BrowserAuthError(f"{label}: Outlook window closed before the message opened")
+                    if self._click_message(page, subject):
+                        clicked = True
+                        break
+                    self._pause(page, context)
+                # Wait for the opened message's body to arrive.
+                body_deadline = time.monotonic() + max(15, self.settings.auth_timeout // 10)
+                while time.monotonic() < body_deadline:
+                    if self._match_body(bodies, target_id, subject):
+                        break
+                    self._pause(page, context)
+                self._save_cookies(context, profile_dir)
+            finally:
+                try:
+                    context.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        msg = self._match_body(bodies, target_id, subject)
+        if not msg:
+            log.warning("%s: opened Outlook but could not capture the full body%s",
+                        label, "" if clicked else " (could not click the message in the list)")
+        return msg
 
     def _scrape(self, profile_dir: Path, label: str) -> list[dict]:
         from playwright.sync_api import Error as PlaywrightError
@@ -545,6 +660,32 @@ _PREVIEW_KEYS = ("Preview", "preview", "BodyPreview", "bodyPreview")
 _SENDER_LIST_KEYS = ("UniqueSenders", "uniqueSenders", "UniqueRecipients")
 _SENDER_OBJ_KEYS = ("From", "from", "Sender", "sender")
 _ID_KEYS = ("ConversationId", "conversationId", "ItemId", "itemId", "id", "Id", "InstanceKey", "immutableId")
+# Full message body (present when a message is opened, not in the inbox list).
+_BODY_KEYS = ("UniqueBody", "uniqueBody", "NormalizedBody", "normalizedBody", "Body", "body")
+
+
+def _html_to_text(raw: str) -> str:
+    text = re.sub(r"(?is)<(script|style).*?</\1>", "", raw)
+    text = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>|</li>|</h[1-6]>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    return re.sub(r"\n\s*\n+", "\n\n", text).strip()
+
+
+def _body_text(d: dict) -> str:
+    for k in _BODY_KEYS:
+        v = d.get(k)
+        content = ctype = None
+        if isinstance(v, dict):
+            content = v.get("Value") or v.get("content") or v.get("value") or v.get("Content")
+            ctype = str(v.get("BodyType") or v.get("contentType") or v.get("ContentType") or "").lower()
+        elif isinstance(v, str):
+            content = v
+        if content:
+            looks_html = ("htm" in (ctype or "")) or (ctype in ("1", "html")) or ("<" in content[:400] and ">" in content[:400])
+            return _html_to_text(content) if looks_html else content.strip()
+    return ""
 
 
 def _first(d: dict, keys) -> object:
@@ -606,6 +747,7 @@ def _as_message(d: dict) -> dict | None:
         "date": str(date or ""),
         "snippet": str(_first(d, _PREVIEW_KEYS) or "").strip(),
         "unread": (not read) if read is not None else None,
+        "body": _body_text(d),
     }
 
 
