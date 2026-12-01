@@ -31,7 +31,12 @@ from email_mcp.config import Settings
 log = logging.getLogger(__name__)
 
 # Microsoft hosts whose requests carry a bearer token we want to inspect.
-TOKEN_HOSTS = ("graph.microsoft.com", "outlook.office.com", "outlook.office365.com", "substrate.office.com")
+# Microsoft is migrating its apps to the *.cloud.microsoft domain, so match both.
+TOKEN_HOSTS = ("graph.microsoft.com", "outlook.office.com", "outlook.office365.com",
+               "substrate.office.com", "cloud.microsoft")
+# Hosts whose JSON responses may carry the inbox (Outlook on the web, old + new).
+MAIL_DATA_HOSTS = ("outlook.office.com", "outlook.office365.com", "substrate.office.com",
+                   "outlook.cloud.microsoft", "cloud.microsoft", "outlook.live.com")
 # A token's audience is Microsoft Graph when its `aud` claim is one of these.
 GRAPH_AUDS = {"https://graph.microsoft.com", "https://graph.microsoft.com/", "00000003-0000-0000-c000-000000000000"}
 
@@ -61,7 +66,8 @@ LOGIN_URLS = (
     "https://www.office.com/launch/onedrive",
 )
 # Hosts that mean "signed in and inside an app" (vs the login/consent pages).
-SIGNED_IN_HOSTS = ("office.com", "outlook.office.com", "outlook.office365.com", "microsoft365.com", "sharepoint.com")
+SIGNED_IN_HOSTS = ("office.com", "outlook.office.com", "outlook.office365.com", "microsoft365.com",
+                   "sharepoint.com", "cloud.microsoft", "outlook.live.com")
 LOGIN_HOSTS = ("login.microsoftonline.com", "login.live.com", "login.windows.net")
 
 
@@ -131,8 +137,8 @@ class GraphTokenBroker:
         self.match_hosts = match_hosts
         self.graph_host = graph_host
         self.dwell = dwell
-        self.scrape_hosts = ("outlook.office", "substrate.office")
-        self.inbox_url = "https://outlook.office.com/mail/0/"
+        self.scrape_hosts = MAIL_DATA_HOSTS
+        self.inbox_url = "https://outlook.cloud.microsoft/mail/"
         self._pool: dict[str, list[_Token]] = defaultdict(list)
         self._pool_lock = threading.Lock()
         self._account_locks: dict[str, threading.Lock] = {}
@@ -216,6 +222,7 @@ class GraphTokenBroker:
         found: dict[str, dict] = {}
 
         seen_json: list[str] = []  # candidate JSON endpoints, for diagnostics
+        parsed = {"n": 0}
 
         def on_response(response) -> None:
             url = response.url
@@ -223,16 +230,21 @@ class GraphTokenBroker:
             if not any(h in host for h in self.scrape_hosts):
                 return
             try:
-                if "json" not in (response.headers.get("content-type", "")):
+                headers = response.headers
+                if "json" not in headers.get("content-type", ""):
                     return
+                if int(headers.get("content-length", "0") or 0) > 8_000_000:
+                    return  # skip very large payloads
             except Exception:  # noqa: BLE001
                 return
             if len(seen_json) < 60:
                 seen_json.append(url.split("?")[0])
-            if not any(k in url for k in ("service.svc", "FindConversation", "FindItem",
-                                          "GetConversationItems", "search", "messages", "ReactList",
-                                          " owa", "/mail/", "conversation", "Conversation")):
+            if parsed["n"] >= 120:
                 return
+            parsed["n"] += 1
+            # Outlook's data endpoints vary (and now live on *.cloud.microsoft),
+            # so just try to parse every JSON response; the parser ignores
+            # anything that isn't a mail item.
             try:
                 payload = response.json()
             except Exception:  # noqa: BLE001
