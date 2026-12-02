@@ -334,11 +334,23 @@ class AccountManager:
 
     def mail_message(self, account: Account, message_id: str, max_chars: int) -> dict:
         if self.mail_scraped(account):
-            for m in self.broker.scrape_inbox(account, unread_only=False, limit=100):
-                if m.get("id") == message_id:
-                    return {**m, "body": m.get("snippet", ""), "body_truncated": False,
-                            "note": "preview only; open the message in Outlook for the full body"}
-            raise ValueError(f"message {message_id} not found in the Outlook inbox view")
+            summary = next(
+                (m for m in self.broker.scrape_inbox(account, unread_only=False, limit=100)
+                 if m.get("id") == message_id), None)
+            if summary is None:
+                raise ValueError(f"message {message_id} not found in the Outlook inbox view")
+            # Open the message in Outlook to get its full body (the inbox list
+            # only carries a preview).
+            try:
+                full = self.broker.scrape_message(account, summary, max_chars)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Full body fetch failed for %s: %s", account.label, exc)
+                full = None
+            summary.pop("body", None)
+            if full and full.get("body"):
+                return {**summary, "body": full["body"], "body_truncated": full.get("body_truncated", False)}
+            return {**summary, "body": summary.get("snippet", ""), "body_truncated": False,
+                    "note": "Could not read the full body from Outlook; this is the preview only."}
         return self.provider(account).get_message(self.api(account, "mail"), message_id, max_chars)
 
     def require_mail_write(self, account: Account) -> None:

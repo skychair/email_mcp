@@ -340,6 +340,8 @@ def test_browser_mail_routes_to_scraper(tmp_path):
     from email_mcp.accounts import Account, AccountManager
 
     class FakeBroker:
+        def __init__(self):
+            self.full = None  # set to return a full body
         def get_token(self, account, capability="any"):
             return "t"
         def invalidate(self, account_id):
@@ -352,6 +354,8 @@ def test_browser_mail_routes_to_scraper(tmp_path):
                  "snippet": "x", "unread": False, "to": "", "thread_id": None},
             ]
             return [m for m in msgs if (m["unread"] or not unread_only)][:limit]
+        def scrape_message(self, account, summary, max_chars=20000):
+            return self.full
 
     mgr = AccountManager(Settings(data_dir=tmp_path), http=httpx.Client())
     mgr._broker = FakeBroker()
@@ -361,8 +365,15 @@ def test_browser_mail_routes_to_scraper(tmp_path):
     assert [m["subject"] for m in mgr.mail_summaries(acct, False, 25, None)] == ["Hi", "Old"]
     assert [m["subject"] for m in mgr.mail_summaries(acct, True, 25, None)] == ["Hi"]
     assert mgr.mail_unread_count(acct) == 1
+
+    # Full body unavailable -> preview fallback with a note.
     gm = mgr.mail_message(acct, "C1", 20000)
     assert gm["body"] == "yo" and "preview only" in gm["note"]
+
+    # Full body available -> returned, no fallback note.
+    mgr._broker.full = {"body": "Full message text here", "body_truncated": False}
+    gm2 = mgr.mail_message(acct, "C1", 20000)
+    assert gm2["body"] == "Full message text here" and "note" not in gm2 and gm2["subject"] == "Hi"
     with pytest.raises(ValueError):  # search not supported when scraping
         mgr.mail_summaries(acct, False, 25, "term")
     with pytest.raises(ValueError):  # read-only
@@ -476,6 +487,28 @@ def test_parse_messages_owa_shapes():
 
     # Noise (no subject/sender, or no date/id) is ignored.
     assert parse_messages({"foo": 1, "items": [{"color": "red"}, {"Subject": "x"}]}) == []
+
+
+def test_parse_message_full_body():
+    from email_mcp.browser import parse_messages
+
+    # An opened message (GetConversationItems-style) carries a full HTML body.
+    opened = {"Items": [{
+        "ItemId": {"Id": "AAQk123"}, "Subject": "TeleSense sensors",
+        "From": {"Mailbox": {"Name": "Shalin Parmar", "Address": "shalin@upl.com"}},
+        "DateTimeReceived": "2026-12-01T13:35:00Z",
+        "Body": {"BodyType": "HTML",
+                 "Value": "<div>Hi Nick,</div><div>Please add detail.</div><p>Thanks &amp; regards</p>"},
+    }]}
+    msgs = parse_messages(opened)
+    assert len(msgs) == 1
+    assert msgs[0]["body"] == "Hi Nick,\nPlease add detail.\nThanks & regards"
+
+    # Graph-style body shape.
+    g = parse_messages({"id": "m1", "subject": "x", "receivedDateTime": "2026-12-01T00:00:00Z",
+                        "from": {"emailAddress": {"name": "A", "address": "a@b.com"}},
+                        "body": {"contentType": "text", "content": "plain line"}})
+    assert g[0]["body"] == "plain line"
 
 
 def test_jwt_helpers():
