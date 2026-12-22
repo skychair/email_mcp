@@ -21,8 +21,11 @@ def _msg(ident, **kw):
 
 
 class FakeBroker:
-    def __init__(self, inbox=(), fail=()):
-        self.inbox, self.fail, self.batches = list(inbox), set(fail), []
+    def __init__(self, inbox=(), fail=(), sent=()):
+        self.inbox, self.fail, self.batches, self.sent = list(inbox), set(fail), [], list(sent)
+
+    def scrape_sent(self, account, limit=100):
+        return [dict(m) for m in self.sent]
 
     def scrape_inbox(self, account, unread_only=False, limit=25):
         return [dict(m) for m in self.inbox if m["unread"] or not unread_only][:limit]

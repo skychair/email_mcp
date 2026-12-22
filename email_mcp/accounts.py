@@ -336,6 +336,13 @@ class AccountManager:
             return self.broker.scrape_inbox(account, unread_only=False, limit=limit)
         return self.provider(account).list_messages(self.api(account, "mail"), False, limit, None)
 
+    def sent_items(self, account: Account, limit: int = 100) -> list[dict]:
+        """Sent Items listing for the archiver. A scraped one may include inbox mail."""
+        if self.mail_scraped(account):
+            # No tighter limit: inbox mail in the listing could push sent mail out.
+            return self.broker.scrape_sent(account, limit=1000)
+        return self.provider(account).list_sent(self.api(account, "mail"), limit)
+
     def mail_unread_count(self, account: Account, recent: list[dict] | None = None) -> int:
         if self.mail_scraped(account):
             msgs = recent if recent is not None else self.broker.scrape_inbox(account, unread_only=True, limit=50)

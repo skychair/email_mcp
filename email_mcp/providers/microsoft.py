@@ -171,6 +171,11 @@ class MicrosoftProvider(Provider):
             items = api.get(f"{GRAPH}/me/mailFolders/inbox/messages", params=params).get("value", [])
         return [_summary(m) for m in items[:limit]]
 
+    def list_sent(self, api, limit=20):
+        params = {"$top": limit, "$select": MSG_SELECT, "$orderby": "receivedDateTime desc"}
+        items = api.get(f"{GRAPH}/me/mailFolders/sentitems/messages", params=params).get("value", [])
+        return [_summary(m) for m in items[:limit]]
+
     def get_message(self, api, message_id, max_chars=20000):
         m = api.get(
             f"{GRAPH}/me/messages/{message_id}",

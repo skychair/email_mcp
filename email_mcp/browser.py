@@ -225,7 +225,26 @@ class GraphTokenBroker:
             messages = [m for m in messages if m.get("unread") in (True, None)]
         return messages[:limit]
 
-    def _scrape(self, profile_dir: Path, label: str) -> list[dict]:
+    def scrape_sent(self, account, limit: int = 100) -> list[dict]:
+        """Read Sent Items. May include inbox mail that Outlook loads along the way."""
+        with self.account_lock(account.id):
+            profile = self.settings.profiles_dir / account.id
+            if not profile.exists():
+                raise BrowserAuthError(f"{account.label}: no saved browser session; re-authenticate the account")
+            return self._scrape(profile, account.label, sent=True)[:limit]
+
+    def _show_sent(self, page, label: str) -> None:
+        """Make sure Outlook shows Sent Items, and give the list time to load."""
+        if "/sentitems" not in urlparse(page.url).path:  # the address was not honoured
+            try:
+                page.get_by_role("treeitem", name=re.compile(r"^\W*Sent Items\b", re.I)).first.click(timeout=8000)
+                page.wait_for_url(re.compile("/sentitems"), timeout=8000)
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"{label}: could not open Sent Items in Outlook "
+                                   f"(at {page.url.split('?')[0][:120]})") from exc
+        page.wait_for_timeout(3000)
+
+    def _scrape(self, profile_dir: Path, label: str, sent: bool = False) -> list[dict]:
         from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
 
@@ -283,7 +302,7 @@ class GraphTokenBroker:
             try:
                 page = context.pages[0] if context.pages else context.new_page()
                 try:
-                    page.goto(self.inbox_url, wait_until="commit", timeout=30000)
+                    page.goto(self.inbox_url + ("sentitems" if sent else ""), wait_until="commit", timeout=30000)
                 except PlaywrightError:
                     pass
                 deadline = time.monotonic() + max(20, self.settings.auth_timeout // 6)
@@ -292,6 +311,8 @@ class GraphTokenBroker:
                     if not context.pages:
                         raise BrowserAuthError(f"{label}: Outlook window closed before the inbox loaded")
                     self._pause(page, context)
+                if sent and found:
+                    self._show_sent(page, label)
                 settle = time.monotonic() + 2.0
                 while time.monotonic() < settle:
                     self._pause(page, context)
@@ -318,7 +339,7 @@ class GraphTokenBroker:
                     "so the session persists for background mail checks."
                 )
             raise BrowserAuthError(
-                f"{label}: could not read the inbox from Outlook on the web. The session may have expired "
+                f"{label}: could not read {'Sent Items' if sent else 'the inbox'} from Outlook on the web. The session may have expired "
                 "(re-authenticate the account), or Outlook's page changed. See the log for the endpoints seen."
             )
         # Newest first when a date is present.
