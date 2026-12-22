@@ -16,11 +16,10 @@ import os
 import re
 import threading
 from datetime import datetime, timezone
-from email import policy
-from email.parser import BytesHeaderParser
 from pathlib import Path
 from typing import Any
 
+from email_mcp import eml
 from email_mcp.accounts import STATE_AUTHENTICATING, STATE_NEEDS_REAUTH, Account, AccountManager
 
 log = logging.getLogger(__name__)
@@ -67,17 +66,8 @@ def eml_filename(path: Path, key: str) -> str:
     The timestamp is the message's date in UTC, so a thread sorts in order, or the
     time of download when the message has no usable date.
     """
-    with path.open("rb") as fh:
-        headers = BytesHeaderParser(policy=policy.default).parse(fh)
-    if not any(h in headers for h in ("From", "Date", "Subject", "MIME-Version")):
-        raise ValueError("downloaded file is not an email")
-    try:
-        date = headers["Date"].datetime
-        if date.tzinfo is None:  # "-0000": UTC, sender's zone unknown
-            date = date.replace(tzinfo=timezone.utc)
-        date = date.astimezone(timezone.utc)
-    except Exception:  # noqa: BLE001 - missing or malformed header
-        date = datetime.now(timezone.utc)
+    headers = eml.parse(path.read_bytes())
+    date = eml.message_date(headers) or datetime.now(timezone.utc)
     try:
         subject = str(headers["Subject"] or "")
     except Exception:  # noqa: BLE001
