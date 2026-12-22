@@ -11,6 +11,8 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -347,20 +349,44 @@ class AccountManager:
                  if m.get("id") == message_id), None)
             if summary is None:
                 raise ValueError(f"message {message_id} not found in the Outlook inbox view")
-            # Open the message in Outlook to get its full body (the inbox list
-            # only carries a preview).
+            item_ids = summary.pop("item_ids", [])
             try:
-                full = self.broker.scrape_message(account, summary, max_chars)
+                return {**summary, **self._downloaded_message(account, item_ids, max_chars)}
             except Exception as exc:  # noqa: BLE001
                 log.warning("Full body fetch failed for %s: %s", account.label, exc)
-                full = None
-            summary.pop("body", None)
-            summary.pop("item_ids", None)
-            if full and full.get("body"):
-                return {**summary, "body": full["body"], "body_truncated": full.get("body_truncated", False)}
+            # Never another message's text: the preview belongs to this listing.
             return {**summary, "body": summary.get("snippet", ""), "body_truncated": False,
                     "note": "Could not read the full body from Outlook; this is the preview only."}
         return self.provider(account).get_message(self.api(account, "mail"), message_id, max_chars)
+
+    def _downloaded_message(self, account: Account, item_ids: list[str], max_chars: int) -> dict:
+        """The newest of the given messages, read from Outlook's EML downloads.
+
+        A scraped listing entry can stand for a thread; like its preview, the
+        result is the latest message. Downloads go by exact message id and do not
+        mark anything read.
+        """
+        from email_mcp import eml
+
+        messages: list = []
+        errors: list[str] = []
+        # Outlook lists a thread's messages newest first; the dates settle it.
+        items = [{"key": str(i), "item_id": item_id} for i, item_id in enumerate(item_ids[:5])]
+        if not items:
+            raise ValueError("Outlook gave no message id")
+        with tempfile.TemporaryDirectory(prefix="email_mcp-") as tmp:
+            self.broker.download_messages(
+                account, items, Path(tmp),
+                lambda item, path: messages.append(eml.parse(path.read_bytes())),
+                lambda item, error: errors.append(error))
+        if errors:  # the missing one might be the newest
+            raise ValueError(errors[0])
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        # max() keeps the first of equals, i.e. Outlook's own order without dates.
+        result = eml.content(max(messages, key=lambda m: eml.message_date(m) or oldest), max_chars)
+        if len(item_ids) > 1:
+            result["note"] = f"latest of {len(item_ids)} inbox messages in this thread"
+        return result
 
     def require_mail_write(self, account: Account) -> None:
         if self.mail_scraped(account):
