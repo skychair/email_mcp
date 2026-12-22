@@ -15,6 +15,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from email_mcp.accounts import Account, AccountManager
+from email_mcp.archive_search import ArchiveSearch
 from email_mcp.config import Settings
 from email_mcp.poller import Poller
 
@@ -29,6 +30,10 @@ unique within an account, so always pass the `account_id` returned with a
 message back to get_message / reply_to_email / mark_read. If a tool reports an
 account needs re-authentication, ask the user to re-authenticate it in the
 email_mcp terminal app.
+
+search_archive finds saved copies of received and sent mail (folder "sent" for
+mail the user wrote) and get_archived_message returns one in full. Archive ids
+only work with get_archived_message, not with the live-mail tools.
 
 Microsoft 365 accounts also expose files: list_drives and list_sharepoint_sites
 find OneDrive and shared document libraries (each gives a drive_id), list_files
@@ -51,6 +56,13 @@ class EmailTools:
     def __init__(self, manager: AccountManager, poller: Poller):
         self.manager = manager
         self.poller = poller
+        root = manager.settings.archive_dir
+        self._archive_search = ArchiveSearch(root) if root else None
+
+    def _archive(self) -> ArchiveSearch:
+        if self._archive_search is None:
+            raise ValueError("The mail archive is off. Set EMAIL_ARCHIVE_DIR in exports and restart the app.")
+        return self._archive_search
 
     def _fan_out(
         self,
@@ -95,6 +107,16 @@ class EmailTools:
     def get_message(self, account, message_id, max_chars) -> dict[str, Any]:
         a = self.manager.get(account)
         return _tag(a, self.manager.mail_message(a, message_id, max_chars))
+
+    def search_archive(self, account, folder, query, since, until, limit) -> dict[str, Any]:
+        archive, limit = self._archive(), max(1, min(limit, 100))
+        msgs, errors = self._fan_out(account, lambda a: archive.search(a, folder, query, since, until, limit))
+        msgs.sort(key=lambda m: m["date"], reverse=True)
+        return {"messages": msgs[:limit], "errors": errors}
+
+    def get_archived_message(self, account, message_id, max_chars) -> dict[str, Any]:
+        a = self.manager.get(account)
+        return _tag(a, self._archive().get(a, message_id, max_chars))
 
     def send_email(self, account, to, subject, body, cc, bcc) -> dict[str, Any]:
         a = self.manager.get(account)
@@ -234,6 +256,30 @@ def build_server(manager: AccountManager, poller: Poller) -> MCPServer:
     async def get_message(account: str, message_id: str, max_chars: int = 20000) -> dict[str, Any]:
         """Get the full text body, headers and attachment list of one message."""
         return await call(tools.get_message, account, message_id, max_chars)
+
+    @mcp.tool()
+    async def search_archive(
+        query: str | None = None,
+        folder: str = "all",
+        account: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Search saved copies of received and sent mail, newest first.
+
+        folder is "inbox", "sent" (mail the user sent) or "all". query matches
+        messages containing every word, in the sender, recipients, subject, body
+        or attachment names; omit it to list the latest. since and until are ISO
+        dates (UTC, until included). Read a result with get_archived_message,
+        passing its account_id and id.
+        """
+        return await call(tools.search_archive, account, folder, query, since, until, limit)
+
+    @mcp.tool()
+    async def get_archived_message(account: str, message_id: str, max_chars: int = 20000) -> dict[str, Any]:
+        """Get the full text, headers and attachment list of a search_archive result."""
+        return await call(tools.get_archived_message, account, message_id, max_chars)
 
     @mcp.tool()
     async def send_email(

@@ -206,15 +206,16 @@ TUI to log in again.
 Set `EMAIL_ARCHIVE_DIR` in `exports` and restart to keep a local copy of your mail:
 
 ```
-$EMAIL_ARCHIVE_DIR/<account label>/2026-12-01_100000_Lunch_<id>.eml
+$EMAIL_ARCHIVE_DIR/<account label>/2026-12-01_100000_Lunch_<id>.eml        received
+$EMAIL_ARCHIVE_DIR/<account label>/Sent/2026-12-01_113000_Re_Lunch_<id>.eml   sent
 ```
 
 - File names start with the message's date and time in UTC and end with an id, so
   messages of one thread never overwrite each other.
-- Each poll compares the inbox with the directory and downloads what is missing,
+- Each poll compares the inbox and Sent Items with the directory and downloads what is missing,
   so existing mail and mail that arrived while the app was off are included. It
-  covers what the app can list: the newest 100 inbox messages, or for
-  browser-session accounts the conversations Outlook loads when the inbox opens.
+  covers what the app can list: the newest 100 messages of each folder, or
+  for browser-session accounts the conversations Outlook loads when it opens.
   Pausing polling also pauses archiving.
 - Downloads run headlessly in the account's saved browser session, using
   Outlook's own **right-click > Download > Download as EML**, which does not open
@@ -225,6 +226,8 @@ $EMAIL_ARCHIVE_DIR/<account label>/2026-12-01_100000_Lunch_<id>.eml
   "Yes" to "Stay signed in?". Google accounts are not archived.
 - Files are never deleted, even when the message or the account is removed. If
   you delete a file whose message is still listed, it is downloaded again.
+- The `search_archive` and `get_archived_message` tools query the saved files,
+  including mail that is no longer in the mailbox.
 
 ## Connecting Claude
 
@@ -250,6 +253,8 @@ For Claude Desktop or other clients, point an HTTP MCP connection at the same UR
 | `list_accounts` | Accounts with provider, email, auth state, unread count |
 | `list_messages` | Recent inbox mail across all accounts (or one); `unread_only`, `query` (Gmail search / Microsoft KQL), `limit` |
 | `get_message` | Full plain-text body, headers and attachment list |
+| `search_archive` | Search saved received and sent mail (`folder`: `inbox`, `sent`, `all`) by words and dates; needs `EMAIL_ARCHIVE_DIR` |
+| `get_archived_message` | Full text, headers and attachment list of an archived message |
 | `send_email` | Send plain-text mail from a chosen account (to/cc/bcc) |
 | `reply_to_email` | Reply or reply-all to a message |
 | `mark_read` | Mark a message read or unread |

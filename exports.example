@@ -85,8 +85,8 @@ export POLL_INTERVAL_SECONDS=300
 # file are stored. Defaults to ~/.local/share/email_mcp
 # export EMAIL_MCP_DATA_DIR="$HOME/.local/share/email_mcp"
 # Archive mail as .eml files under this directory, in one subdirectory per
-# account (named after the account's label). Each poll downloads inbox messages
-# that are not there yet, using Outlook on the web's "Download as EML" in the
+# account (named after the account's label). Each poll downloads inbox and
+# sent messages (the latter into a Sent subdirectory) that are not there yet, using Outlook on the web's "Download as EML" in the
 # account's saved browser session. Microsoft 365 / Outlook accounts only.
 # Leave empty to turn archiving off.
 export EMAIL_ARCHIVE_DIR=""

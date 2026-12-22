@@ -1,4 +1,6 @@
-"""Archive inbox mail as .eml files, one directory per account.
+"""Archive inbox and sent mail as .eml files, one directory per account.
+
+Inbox mail is saved in the account's directory and sent mail in ``Sent`` below it.
 
 Every poll hands the current inbox listing to the archiver, which downloads
 whatever is not on disk yet through Outlook on the web ("Download as EML", see
@@ -17,7 +19,7 @@ import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from email_mcp import eml
 from email_mcp.accounts import STATE_AUTHENTICATING, STATE_NEEDS_REAUTH, Account, AccountManager
@@ -29,6 +31,7 @@ log = logging.getLogger(__name__)
 BATCH_SIZE = 25
 # Give up on a message after this many failures, until the app restarts.
 MAX_ATTEMPTS = 3
+SENT_DIR = "Sent"
 
 
 def account_dirname(account: Account) -> str:
@@ -77,6 +80,10 @@ def eml_filename(path: Path, key: str) -> str:
     return f"{date:%Y-%m-%d_%H%M%S}_{slug or 'no_subject'}_{key}.eml"
 
 
+def _archived(directory: Path) -> set[str]:
+    return {p.stem.rsplit("_", 1)[-1] for p in directory.glob("*.eml")}
+
+
 class Archiver:
     def __init__(self, manager: AccountManager, root: Path):
         self.manager = manager
@@ -116,9 +123,12 @@ class Archiver:
             log.warning("%s: archiving is only available for Microsoft 365 / Outlook accounts", account.label)
         return False
 
-    def directory(self, account: Account) -> Path:
+    def directory(self, account: Account, sent: bool = False) -> Path:
         path = self.root / account_dirname(account)
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if sent:
+            path = path / SENT_DIR
+            path.mkdir(exist_ok=True, mode=0o700)
         return path
 
     def submit(self, account: Account, messages: list[dict[str, Any]]) -> None:
@@ -141,26 +151,52 @@ class Archiver:
                 account = next((a for a in self.manager.list() if a.id == account_id), None)
                 if account is None:
                     continue
-                try:
-                    self.archive(account, messages)
-                    self._last_error.pop(account_id, None)
-                except Exception as exc:  # noqa: BLE001
-                    # The next poll retries; don't repeat the same line each time.
-                    if self._last_error.get(account_id) != str(exc):
-                        self._last_error[account_id] = str(exc)
-                        log.error("Archiving %s failed: %s", account.label, exc)
+                if self._attempt(account, "inbox", lambda: self.archive(account, messages)):
+                    self._attempt(account, "sent mail", lambda: self.archive_sent(account, messages))
+
+    def _attempt(self, account: Account, what: str, action: Callable[[], Any]) -> bool:
+        key = f"{account.id}:{what}"
+        try:
+            action()
+        except Exception as exc:  # noqa: BLE001
+            # The next poll retries; don't repeat the same line each time.
+            if self._last_error.get(key) != str(exc):
+                self._last_error[key] = str(exc)
+                log.error("Archiving %s of %s failed: %s", what, account.label, exc)
+            return False
+        self._last_error.pop(key, None)
+        return True
 
     def _interrupted(self, account: Account) -> bool:
         return self._stop.is_set() or account.state in (STATE_AUTHENTICATING, STATE_NEEDS_REAUTH)
 
+    def archive_sent(self, account: Account, inbox: list[dict[str, Any]]) -> int:
+        """Archive the Sent Items folder; ``inbox`` is the current inbox listing."""
+        if self._interrupted(account):
+            return 0
+        wanted = self._missing(account, self.manager.sent_items(account), self.directory(account, sent=True))
+        if self.manager.mail_scraped(account) and wanted:
+            # Outlook may load inbox mail too while it opens Sent Items. Ids are
+            # unique to a folder, so whatever the inbox has is not sent mail.
+            received = set(wanted_items(inbox)) | _archived(self.directory(account))
+            if set(wanted) - received:
+                # List the inbox again for mail that arrived in the meantime.
+                received |= set(wanted_items(self.manager.inbox_items(account, limit=1000)))
+            wanted = {k: v for k, v in wanted.items() if k not in received}
+        return self._download(account, wanted, self.directory(account, sent=True))
+
     def archive(self, account: Account, messages: list[dict[str, Any]]) -> int:
         """Download every listed message that is not on disk yet; return how many."""
         directory = self.directory(account)
-        have = {p.stem.rsplit("_", 1)[-1] for p in directory.glob("*.eml")}
-        todo = [
-            {"key": key, **item} for key, item in wanted_items(messages).items()
-            if key not in have and self._attempts.get((account.id, key), 0) < MAX_ATTEMPTS
-        ]
+        return self._download(account, self._missing(account, messages, directory), directory)
+
+    def _missing(self, account: Account, messages: list[dict[str, Any]], directory: Path) -> dict[str, dict[str, str]]:
+        have = _archived(directory)
+        return {key: item for key, item in wanted_items(messages).items()
+                if key not in have and self._attempts.get((account.id, key), 0) < MAX_ATTEMPTS}
+
+    def _download(self, account: Account, wanted: dict[str, dict[str, str]], directory: Path) -> int:
+        todo = [{"key": key, **item} for key, item in wanted.items()]
         saved = 0
 
         def on_file(item: dict[str, str], tmp: Path) -> None:
