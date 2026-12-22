@@ -6,10 +6,13 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from email_mcp.accounts import STATE_AUTHENTICATING, STATE_ERROR, STATE_NEEDS_REAUTH, STATE_OK, Account, AccountManager
 from email_mcp.oauth import ReauthRequired
+
+if TYPE_CHECKING:
+    from email_mcp.archive import Archiver
 
 log = logging.getLogger(__name__)
 
@@ -20,8 +23,9 @@ def _msg_key(m: dict[str, Any]) -> str:
 
 
 class Poller:
-    def __init__(self, manager: AccountManager, interval: int):
+    def __init__(self, manager: AccountManager, interval: int, archiver: Archiver | None = None):
         self.manager = manager
+        self.archiver = archiver
         self.interval = interval
         self.paused = False
         self.next_check: float = time.time()
@@ -91,7 +95,18 @@ class Poller:
 
     def _check_account(self, account: Account) -> list[dict[str, Any]]:
         try:
-            recent = self.manager.mail_summaries(account, unread_only=True, limit=25, query=None)
+            if self.archiver and self.archiver.supports(account):
+                # The archive wants read mail too, so list the whole inbox view.
+                inbox = self.manager.inbox_items(account)
+                self.archiver.submit(account, inbox)
+            else:
+                inbox = None
+            if inbox is not None and self.manager.mail_scraped(account):
+                # Same data a second scrape would return; skip the extra browser run.
+                recent = [{k: v for k, v in m.items() if k != "item_ids"}
+                          for m in inbox if m.get("unread") in (True, None)][:25]
+            else:
+                recent = self.manager.mail_summaries(account, unread_only=True, limit=25, query=None)
             account.unread = self.manager.mail_unread_count(account, recent=recent)
         except ReauthRequired:
             return []

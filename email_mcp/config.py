@@ -91,6 +91,7 @@ class Settings:
     oauth_redirect_port: int = 8765
     poll_interval: int = 300
     data_dir: Path = Path.home() / ".local" / "share" / "email_mcp"
+    archive_dir: Path | None = None  # None: archiving is off
     log_level: str = "INFO"
     browser_channel: str = ""
     auth_timeout: int = 300
@@ -114,6 +115,7 @@ class Settings:
     @classmethod
     def from_env(cls, env: dict[str, str]) -> "Settings":
         data_dir = env.get("EMAIL_MCP_DATA_DIR", "").strip()
+        archive_dir = env.get("EMAIL_ARCHIVE_DIR", "").strip()
         # Fall back to the built-in public client so M365 works with no app
         # registration; an explicit MS_CLIENT_ID (not the placeholder) wins.
         ms_client_id = env.get("MS_CLIENT_ID", "").strip()
@@ -135,6 +137,7 @@ class Settings:
             oauth_redirect_port=_int(env, "OAUTH_REDIRECT_PORT", 8765),
             poll_interval=max(30, _int(env, "POLL_INTERVAL_SECONDS", 300)),
             data_dir=Path(data_dir).expanduser() if data_dir else cls.data_dir,
+            archive_dir=Path(archive_dir).expanduser().resolve() if archive_dir else None,
             log_level=(env.get("LOG_LEVEL", "").strip() or "INFO").upper(),
             browser_channel=env.get("PLAYWRIGHT_BROWSER_CHANNEL", "").strip(),
             auth_timeout=_int(env, "AUTH_TIMEOUT_SECONDS", 300),

@@ -323,8 +323,16 @@ class AccountManager:
         if self.mail_scraped(account):
             if query:
                 raise ValueError(f"{account.label}: mail search isn't available on a browser-session account")
-            return self.broker.scrape_inbox(account, unread_only, limit)
+            return [{k: v for k, v in m.items() if k != "item_ids"}
+                    for m in self.broker.scrape_inbox(account, unread_only, limit)]
         return self.provider(account).list_messages(self.api(account, "mail"), unread_only, limit, query)
+
+    def inbox_items(self, account: Account, limit: int = 100) -> list[dict]:
+        """Inbox listing for the archiver: like mail_summaries, but scraped
+        conversations keep ``item_ids``, the ids of their individual messages."""
+        if self.mail_scraped(account):
+            return self.broker.scrape_inbox(account, unread_only=False, limit=limit)
+        return self.provider(account).list_messages(self.api(account, "mail"), False, limit, None)
 
     def mail_unread_count(self, account: Account, recent: list[dict] | None = None) -> int:
         if self.mail_scraped(account):
@@ -347,6 +355,7 @@ class AccountManager:
                 log.warning("Full body fetch failed for %s: %s", account.label, exc)
                 full = None
             summary.pop("body", None)
+            summary.pop("item_ids", None)
             if full and full.get("body"):
                 return {**summary, "body": full["body"], "body_truncated": full.get("body_truncated", False)}
             return {**summary, "body": summary.get("snippet", ""), "body_truncated": False,
@@ -402,14 +411,16 @@ class AccountManager:
         if not self._auth_lock.acquire(blocking=False):
             raise oauth.OAuthError("Another login is already in progress; finish or close that browser first")
         try:
-            return oauth.interactive_login(
-                self.http,
-                cfg,
-                self.settings.profiles_dir / profile_id,
-                channel=self.settings.browser_channel,
-                timeout=self.settings.auth_timeout,
-                login_hint=login_hint,
-            )
+            # Chromium allows one process per profile; wait for background use to end.
+            with self.broker.account_lock(profile_id):
+                return oauth.interactive_login(
+                    self.http,
+                    cfg,
+                    self.settings.profiles_dir / profile_id,
+                    channel=self.settings.browser_channel,
+                    timeout=self.settings.auth_timeout,
+                    login_hint=login_hint,
+                )
         finally:
             self._auth_lock.release()
 

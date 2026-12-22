@@ -26,7 +26,8 @@ import threading
 import time
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import Callable
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from email_mcp.config import Settings
 
@@ -71,6 +72,14 @@ LOGIN_URLS = (
 SIGNED_IN_HOSTS = ("office.com", "outlook.office.com", "outlook.office365.com", "microsoft365.com",
                    "sharepoint.com", "cloud.microsoft", "outlook.live.com")
 LOGIN_HOSTS = ("login.microsoftonline.com", "login.live.com", "login.windows.net")
+
+# Requests that would change the mailbox. Opening a message makes Outlook mark it
+# read; the archiver must not have that side effect, so its session drops these.
+_WRITE_ACTION = re.compile(
+    r"^(UpdateItem|ApplyConversationAction|Mark\w*|CreateItem|DeleteItem|MoveItem|SendItem)$", re.I)
+_WRITE_GRAPHQL = re.compile(r"\bmutation\b", re.I)
+# What Outlook requests for "Download as EML"; its id parameter names the message.
+_DOWNLOAD_REQUEST = re.compile(r"/service\.svc/s/DownloadMessage\?", re.I)
 
 
 class BrowserAuthError(Exception):
@@ -152,7 +161,7 @@ class GraphTokenBroker:
         hit = self._pick(account.id, wanted)
         if hit:
             return hit
-        with self._account_lock(account.id):
+        with self.account_lock(account.id):
             hit = self._pick(account.id, wanted)
             if hit:
                 return hit
@@ -174,7 +183,7 @@ class GraphTokenBroker:
 
     def login_interactive(self, profile_dir: Path, timeout: int, label: str = "account") -> None:
         """Open a visible browser for the user to sign in, filling the token pool."""
-        with self._account_lock(profile_dir.name):
+        with self.account_lock(profile_dir.name):
             tokens = self._capture(profile_dir, LOGIN_URLS, headless=False, timeout=timeout, label=label,
                                    interactive=True)
             self._add(profile_dir.name, tokens)
@@ -206,7 +215,7 @@ class GraphTokenBroker:
     # ----------------------------------------------- Outlook mail scraping
     def scrape_inbox(self, account, unread_only: bool = False, limit: int = 25) -> list[dict]:
         """Read the inbox from Outlook on the web (for tenants with no Graph mail)."""
-        with self._account_lock(account.id):
+        with self.account_lock(account.id):
             profile = self.settings.profiles_dir / account.id
             if not profile.exists():
                 raise BrowserAuthError(
@@ -219,7 +228,7 @@ class GraphTokenBroker:
 
     def scrape_message(self, account, summary: dict, max_chars: int = 20000) -> dict | None:
         """Open one message in Outlook on the web and return its full body text."""
-        with self._account_lock(account.id):
+        with self.account_lock(account.id):
             profile = self.settings.profiles_dir / account.id
             if not profile.exists():
                 raise BrowserAuthError(
@@ -318,7 +327,7 @@ class GraphTokenBroker:
                     if self._match_body(bodies, target_id, subject):
                         break
                     self._pause(page, context)
-                self._save_cookies(context, profile_dir)
+                save_cookies(context, profile_dir)
             finally:
                 try:
                     context.close()
@@ -366,7 +375,11 @@ class GraphTokenBroker:
                 return
             for m in parse_messages(payload):
                 key = m["id"] or f'{m["from"]}|{m["subject"]}|{m["date"]}'
-                found.setdefault(key, m)
+                if key in found:  # same conversation again, maybe with more messages
+                    ids = found[key]["item_ids"]
+                    ids.extend(i for i in m["item_ids"] if i not in ids)
+                else:
+                    found[key] = m
 
         launch_kwargs = dict(
             headless=True,
@@ -401,7 +414,7 @@ class GraphTokenBroker:
                         final_urls.append(pg.url)
                     except PlaywrightError:
                         pass
-                self._save_cookies(context, profile_dir)
+                save_cookies(context, profile_dir)
             finally:
                 try:
                     context.close()
@@ -425,8 +438,138 @@ class GraphTokenBroker:
         # Newest first when a date is present.
         return sorted(found.values(), key=lambda m: m.get("date") or "", reverse=True)
 
+    # ------------------------------------------------ Outlook EML downloads
+    def download_messages(
+        self,
+        account,
+        items: list[dict],
+        directory: Path,
+        on_file: Callable[[dict, Path], None],
+        on_error: Callable[[dict, str], None],
+        should_stop: Callable[[], bool] = lambda: False,
+    ) -> None:
+        """Save messages with Outlook on the web's "Download as EML".
+
+        Each item has a ``key`` and an ``item_id``.
+        ``on_file`` receives a temporary file in ``directory`` and must move it.
+        A failing message is reported to ``on_error`` and the rest carry on; a
+        signed-out session raises BrowserAuthError, as nothing else would work.
+        """
+        from playwright.sync_api import sync_playwright
+
+        with self.account_lock(account.id):
+            profile = self.settings.profiles_dir / account.id
+            if not profile.exists():
+                raise BrowserAuthError(f"{account.label}: no saved browser session; re-authenticate the account")
+            launch_kwargs = dict(
+                headless=True,
+                args=["--disable-blink-features=AutomationControlled"],
+                ignore_default_args=["--enable-automation"],
+                accept_downloads=True,
+                # Requests made by a service worker would bypass the route below.
+                service_workers="block",
+            )
+            if self.settings.browser_channel:
+                launch_kwargs["channel"] = self.settings.browser_channel
+            with sync_playwright() as pw:
+                context = pw.chromium.launch_persistent_context(str(profile), **launch_kwargs)
+                try:
+                    self._load_cookies(context, profile)
+                    context.route("**/*", _block_mailbox_writes)
+                    page = context.new_page()
+                    rows = self._open_inbox(page, account.label)
+                    failures = 0  # in a row
+                    for item in items:
+                        if should_stop():
+                            break
+                        tmp = directory / f".{item['key']}.part"
+                        try:
+                            self._download_eml(page, rows, item["item_id"], tmp, account.label)
+                            on_file(item, tmp)
+                            failures = 0
+                        except Exception as exc:  # noqa: BLE001
+                            on_error(item, (str(exc) or type(exc).__name__).splitlines()[0][:200])
+                            failures += 1
+                            if failures >= 3:  # not about one message; let other accounts go
+                                raise RuntimeError("3 downloads in a row failed; trying again at the next check") from exc
+                        finally:
+                            tmp.unlink(missing_ok=True)
+                    save_cookies(context, profile)
+                finally:
+                    try:
+                        context.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    def _open_inbox(self, page, label: str, timeout: float = 45.0):
+        """Load the inbox and return a locator for the rows of its message list."""
+        page.goto(self.inbox_url, wait_until="commit", timeout=30000)
+        rows = page.locator("[role=option][data-convid]")
+        start = time.monotonic()
+        while not rows.count():
+            waited = time.monotonic() - start
+            on_login = any(h in (urlparse(page.url).hostname or "") for h in LOGIN_HOSTS)
+            if on_login and waited > timeout / 2:  # not just passing through
+                raise BrowserAuthError(
+                    f"{label}: not signed in to Outlook on the web. Re-authenticate the account and answer "
+                    "'Yes' when Microsoft asks to stay signed in."
+                )
+            if waited > timeout:
+                raise RuntimeError(f"the inbox did not load (at {page.url.split('?')[0][:120]})")
+            page.wait_for_timeout(300)
+        return rows
+
+    def _download_eml(self, page, rows, item_id: str, dest: Path, label: str) -> None:
+        """Right-click a row > Download > Download as EML, for the message ``item_id``.
+
+        The list only renders a few rows, and one row can stand for a whole thread,
+        so any row serves to start the download: the message id in Outlook's
+        DownloadMessage request is then set to the one wanted. Right-clicking,
+        unlike opening a message, does not mark it read.
+        """
+        download = page.get_by_role("menuitem", name=re.compile(r"^\W*Download\W*$", re.I))
+        as_eml = page.get_by_role("menuitem", name=re.compile(r"^\W*Download as EML\W*$", re.I))
+        # Graph ids are the URL-safe spelling of the id Outlook uses.
+        wanted = item_id.replace("-", "/").replace("_", "+")
+        requested: list[str] = []
+
+        def pin_id(route) -> None:
+            url = urlparse(route.request.url)
+            query = [(k, wanted if k.lower() == "id" else v) for k, v in parse_qsl(url.query)]
+            if any(k.lower() == "id" for k, _ in query):
+                requested.append(wanted)
+                route.continue_(url=url._replace(query=urlencode(query)).geturl())
+            else:
+                route.abort()  # unknown form: better no file than the wrong message
+
+        menus: list[str] = []  # what each opened menu offered, for diagnostics
+        page.route(_DOWNLOAD_REQUEST, pin_id)
+        try:
+            for i in range(min(rows.count(), 5)):
+                rows.nth(i).click(button="right", timeout=5000)
+                try:
+                    download.first.wait_for(state="visible", timeout=3000)
+                except Exception:  # noqa: BLE001 - not offered for this row
+                    menus.append(_visible_names(page, "menuitem"))
+                    page.keyboard.press("Escape")
+                    continue
+                with page.expect_download(timeout=30000) as pending:
+                    download.first.click(timeout=5000)
+                    as_eml.first.click(timeout=5000)
+                if not requested:
+                    raise RuntimeError("could not tell which message Outlook downloaded")
+                pending.value.save_as(dest)
+                return
+        finally:
+            page.unroute(_DOWNLOAD_REQUEST, pin_id)
+            for _ in range(2):  # submenu, then menu, if a step failed
+                page.keyboard.press("Escape")
+        log.warning("%s: no Download option in Outlook's message menu. Menus opened: %s", label,
+                    " | ".join(menus) or "none")
+        raise RuntimeError("no Download option in Outlook's message menu")
+
     # --------------------------------------------------------------- helpers
-    def _account_lock(self, account_id: str) -> threading.Lock:
+    def account_lock(self, account_id: str) -> threading.Lock:
         with self._locks_lock:
             return self._account_locks.setdefault(account_id, threading.Lock())
 
@@ -562,7 +705,7 @@ class GraphTokenBroker:
                             break
                         self._pause(page, context)
                 if collected or interactive:
-                    self._save_cookies(context, profile_dir)
+                    save_cookies(context, profile_dir)
             finally:
                 try:
                     context.close()
@@ -597,21 +740,8 @@ class GraphTokenBroker:
         except PlaywrightError:
             time.sleep(0.3)
 
-    # Persist cookies (incl. in-memory session cookies that Chromium doesn't write
-    # to the profile) so a headless reopen stays signed in even without "Stay
-    # signed in?" having been accepted.
-    _COOKIE_FILE = "email_mcp_session_cookies.json"
-
-    def _save_cookies(self, context, profile_dir: Path) -> None:
-        try:
-            cookies = context.cookies()
-            if cookies:
-                (profile_dir / self._COOKIE_FILE).write_text(json.dumps(cookies))
-        except Exception:  # noqa: BLE001
-            pass
-
     def _load_cookies(self, context, profile_dir: Path) -> None:
-        path = profile_dir / self._COOKIE_FILE
+        path = profile_dir / _COOKIE_FILE
         if not path.exists():
             return
         try:
@@ -637,6 +767,50 @@ class GraphTokenBroker:
                     context.add_cookies([c])
                 except Exception:  # noqa: BLE001
                     pass
+
+
+# Persist cookies (incl. in-memory session cookies that Chromium doesn't write
+# to the profile) so a headless reopen stays signed in even without "Stay
+# signed in?" having been accepted.
+_COOKIE_FILE = "email_mcp_session_cookies.json"
+
+
+def save_cookies(context, profile_dir: Path) -> None:
+    try:
+        cookies = context.cookies()
+        if cookies:
+            (profile_dir / _COOKIE_FILE).write_text(json.dumps(cookies))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _visible_names(page, role: str) -> str:
+    """Names of the visible elements with an ARIA role, for diagnostics."""
+    names = []
+    for el in page.get_by_role(role).all()[:80]:
+        try:
+            if el.is_visible():
+                names.append((el.get_attribute("aria-label") or el.inner_text(timeout=500)).strip()[:40])
+        except Exception:  # noqa: BLE001 - the page may still be changing
+            continue
+    return ", ".join(repr(n) for n in names if n) or "none"
+
+
+def _block_mailbox_writes(route) -> None:
+    request = route.request
+    url = urlparse(request.url)
+    action = request.headers.get("action", "")
+    match = re.search(r"(?:^|&)action=(\w+)", url.query)
+    writes = (
+        request.method in ("PATCH", "DELETE")
+        or _WRITE_ACTION.match(action)
+        or (match and _WRITE_ACTION.match(match.group(1)))
+        or ("graphql" in url.path.lower() and _WRITE_GRAPHQL.search((request.post_data_buffer or b"").decode(errors="ignore")))
+    )
+    if writes:
+        route.abort()
+    else:
+        route.continue_()
 
 
 def _yn(cap: str, caps: set[str]) -> str:
@@ -729,6 +903,14 @@ def _item_id(d: dict) -> str | None:
     return str(v)[:256] if v is not None else None
 
 
+def _item_ids(d: dict) -> list[str]:
+    """Ids of the individual messages in a conversation (or of the message itself)."""
+    listed = _first(d, ("ItemIds", "itemIds"))
+    values = listed if isinstance(listed, list) else [_first(d, ("ItemId", "itemId"))]
+    ids = [(v.get("Id") or v.get("id")) if isinstance(v, dict) else v for v in values]
+    return [i for i in ids if isinstance(i, str) and i]
+
+
 def _as_message(d: dict) -> dict | None:
     subject = _first(d, _SUBJECT_KEYS)
     sender = _sender(d)
@@ -747,6 +929,7 @@ def _as_message(d: dict) -> dict | None:
         "date": str(date or ""),
         "snippet": str(_first(d, _PREVIEW_KEYS) or "").strip(),
         "unread": (not read) if read is not None else None,
+        "item_ids": _item_ids(d),
         "body": _body_text(d),
     }
 
