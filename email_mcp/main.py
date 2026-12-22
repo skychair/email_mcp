@@ -45,6 +45,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Imported late so the venv check above gives a clean error if deps are missing.
     from email_mcp.accounts import AccountManager
+    from email_mcp.archive import Archiver
     from email_mcp.logbuffer import setup_logging
     from email_mcp.mcp_server import McpServerThread
     from email_mcp.poller import Poller
@@ -55,9 +56,12 @@ def main(argv: list[str] | None = None) -> int:
     # A saved runtime override wins over the exports default; CLI/env can force it.
     saved_interval = manager.get_pref("poll_interval")
     interval = settings.poll_interval if "POLL_INTERVAL_SECONDS" in os.environ else (saved_interval or settings.poll_interval)
-    poller = Poller(manager, max(30, int(interval)))
+    archiver = Archiver(manager, settings.archive_dir) if settings.archive_dir else None
+    poller = Poller(manager, max(30, int(interval)), archiver)
     mcp = McpServerThread(settings, manager, poller)
     mcp.start()
+    if archiver:
+        archiver.start()
     poller.start()
 
     if settings.ms_shared_client:
@@ -84,8 +88,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         poller.stop()
+        if archiver:
+            archiver.stop()
         mcp.stop()
         mcp.join(timeout=5)
         for t in threading.enumerate():
             if t.name == "poller":
                 t.join(timeout=2)
+        if archiver:
+            archiver.join(timeout=5)

@@ -139,6 +139,7 @@ steps are in [`exports.example`](exports.example).
 | `MCP_AUTH_TOKEN` | – | Optional bearer token required by the MCP server |
 | `POLL_INTERVAL_SECONDS` | `300` | Background new-mail check interval (min 30) |
 | `EMAIL_MCP_DATA_DIR` | `~/.local/share/email_mcp` | Tokens, browser profiles, log file |
+| `EMAIL_ARCHIVE_DIR` | – (off) | Save mail as `.eml` files here, one subdirectory per account |
 | `LOG_LEVEL` | `INFO` | Log verbosity |
 
 The same OAuth client is used for every account of that provider, which is how
@@ -197,6 +198,31 @@ python -m email_mcp --headless
 
 In headless mode accounts that need re-authentication are logged; start the
 TUI to log in again.
+
+## Archiving mail as `.eml`
+
+Set `EMAIL_ARCHIVE_DIR` in `exports` and restart to keep a local copy of your mail:
+
+```
+$EMAIL_ARCHIVE_DIR/<account label>/2026-12-01_100000_Lunch_<id>.eml
+```
+
+- File names start with the message's date and time in UTC and end with an id, so
+  messages of one thread never overwrite each other.
+- Each poll compares the inbox with the directory and downloads what is missing,
+  so existing mail and mail that arrived while the app was off are included. It
+  covers what the app can list: the newest 100 inbox messages, or for
+  browser-session accounts the conversations Outlook loads when the inbox opens.
+  Pausing polling also pauses archiving.
+- Downloads run headlessly in the account's saved browser session, using
+  Outlook's own **right-click > Download > Download as EML**, which does not open
+  the message. Requests that would change the mailbox, such as marking a message
+  read, are blocked as well. The menu items are found by their English names, so Outlook must be set to English.
+- OAuth accounts need a live Outlook web session too. If the log says an account
+  is not signed in to Outlook on the web, re-authenticate it (`r`) and answer
+  "Yes" to "Stay signed in?". Google accounts are not archived.
+- Files are never deleted, even when the message or the account is removed. If
+  you delete a file whose message is still listed, it is downloaded again.
 
 ## Connecting Claude
 
@@ -260,6 +286,8 @@ per-account `errors` list, so one broken account never hides the others.
 - The MCP server binds to `127.0.0.1` by default. Anyone who can reach it can
   read and send mail as you, so set `MCP_AUTH_TOKEN` if you change `MCP_HOST`
   or share the machine.
+- Archived mail in `EMAIL_ARCHIVE_DIR` is unencrypted. Files are created with mode
+  `600`, in per-account directories with mode `700`.
 - `exports` and `.claude/` are git-ignored; never commit real client secrets.
 
 ## Troubleshooting

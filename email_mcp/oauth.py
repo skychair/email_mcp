@@ -118,6 +118,7 @@ def capture_auth_code(
     profile_dir: Path,
     channel: str = "",
     timeout: int = 300,
+    save_session: bool = False,
 ) -> str:
     """Open a headed browser at ``auth_url`` and wait for the loopback redirect.
 
@@ -125,6 +126,9 @@ def capture_auth_code(
     navigates to the loopback ``redirect_uri``. Nothing listens on that port, so
     we also intercept the request to show a friendly "you can close this" page
     instead of a connection error, but capture never depends on that working.
+
+    ``save_session`` keeps the login's session cookies, which Chromium itself drops
+    on exit, so Outlook on the web can be opened in this profile later.
     """
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
@@ -194,6 +198,10 @@ def capture_auth_code(
                 context.pages[0].wait_for_timeout(600)
             except Exception:  # noqa: BLE001 - best effort
                 pass
+            if save_session:
+                from email_mcp.browser import save_cookies
+
+                save_cookies(context, profile_dir)
         finally:
             try:
                 context.close()
@@ -262,6 +270,7 @@ def interactive_login(
     state = secrets.token_urlsafe(16)
     url = build_authorize_url(cfg, state, challenge, login_hint)
     log.info("Opening browser for %s login (close the window to cancel)", cfg.provider)
-    code = capture_auth_code(url, cfg.redirect_uri, state, profile_dir, channel, timeout)
+    code = capture_auth_code(url, cfg.redirect_uri, state, profile_dir, channel, timeout,
+                             save_session=cfg.provider == "m365")
     log.info("Authorization code captured; exchanging for tokens")
     return exchange_code(http, cfg, code, verifier)
